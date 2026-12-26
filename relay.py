@@ -35,7 +35,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 
 # ---------------------------------------------------------------- 配置读取
@@ -64,6 +64,11 @@ CORS_ORIGIN = _env("CORS_ORIGIN")
 # 可选 HTTPS：两个都填才生效，证书由 `sudo model-relay tls on` 生成
 TLS_CERT = _env("TLS_CERT")
 TLS_KEY = _env("TLS_KEY")
+
+# 翻译层从本机回环转发时带的标记文件。RPM 只对外部请求计数，
+# 内部这次转发不能再扣用户一次额度。密钥文件只有本机服务用户读得到。
+INTERNAL_KEY_FILE = _env("INTERNAL_KEY_FILE", "/run/model-relay/internal.key")
+INTERNAL_KEY = ""
 
 ALLOW_MODELS = [m for m in (x.strip() for x in _env("ALLOW_MODELS").split(",")) if m]
 
@@ -252,6 +257,39 @@ class TokenStore:
 STORE = TokenStore(TOKENS_FILE, TOKENS_RELOAD_SEC)
 
 
+def _ensure_internal_key():
+    """准备"内部调用"标记文件。已经有了就沿用（重启不换钥匙）。
+
+    建不出来不算致命：翻译层转发会退化成"计一次额度"，其余照常。
+    """
+    global INTERNAL_KEY
+    if not INTERNAL_KEY_FILE:
+        INTERNAL_KEY = ""
+        return
+    try:
+        if not os.path.exists(INTERNAL_KEY_FILE):
+            d = os.path.dirname(INTERNAL_KEY_FILE)
+            if d:
+                os.makedirs(d, mode=0o750, exist_ok=True)
+            fd = os.open(INTERNAL_KEY_FILE,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(os.urandom(32).hex() + "\n")
+            try:
+                os.chmod(INTERNAL_KEY_FILE, 0o600)
+            except OSError:
+                pass
+        with open(INTERNAL_KEY_FILE, "r", encoding="utf-8") as f:
+            INTERNAL_KEY = f.read().strip()
+        if INTERNAL_KEY:
+            log("INFO", "内部调用标记就绪：翻译层转发不重复计入 RPM")
+        else:
+            log("WARN", "内部调用标记是空的，翻译层转发会重复计入 RPM")
+    except OSError as e:
+        INTERNAL_KEY = ""
+        log("WARN", "内部调用标记建不了（%s）：翻译层转发会重复计入 RPM" % e)
+
+
 def load_tokens():
     """兼容老调用：返回 {令牌: 身份}。翻译层也用这个保持同一套令牌。"""
     return STORE.tokens()
@@ -327,6 +365,16 @@ class Relay(BaseHTTPRequestHandler):
         self.ident, self.tok_fp, self.tok_raw = ident, f, raw
         return True
 
+    def _is_internal(self):
+        """本机回环 + 正确标记 = 翻译层的内部转发，只鉴权、不重复计 RPM。"""
+        if not INTERNAL_KEY:
+            return False
+        got = (self.headers.get("X-Relay-Internal") or "").strip()
+        if not got or not hmac.compare_digest(got, INTERNAL_KEY):
+            return False
+        host = self.client_address[0] or ""
+        return host == "::1" or host.startswith("127.")
+
     def _tag(self):
         """日志里显示的身份标签：默认只有指纹，开了 LOG_TOKEN_NAME 才带名字"""
         if self.ident is None:
@@ -389,8 +437,17 @@ class Relay(BaseHTTPRequestHandler):
             return self._send_json(401, {"error": {
                 "message": "token 不对", "type": "auth_error"}})
 
-        # 每个令牌自己的每分钟限额，别人用超了不影响你
-        if self.ident and not rate_ok(self.tok_raw, self.ident.get("rpm") or 0):
+        # 每个令牌自己的每分钟限额，别人用超了不影响你。
+        # 翻译层从本机转发的那一次不算新请求：用户只按一次外部请求计。
+        internal = self._is_internal()
+        # 计数规则（全项目只有这一份账）：
+        #   外部请求            -> 记 1 次
+        #   翻译层内部调用      -> 不记
+        #   翻译层替用户发的那一次 -> 记 1 次（它就代表用户这一次请求）
+        # 这样 8080 直连、8081 翻译层，用的是同一个计数器，
+        # 不会出现"两个口各算各的、额度翻倍"。
+        paid = internal and (self.headers.get("X-Relay-Quota") or "").strip() == "1"
+        if self.ident and (not internal or paid) and not rate_ok(self.tok_raw, self.ident.get("rpm") or 0):
             if ACCESS_LOG:
                 log("WARN", "429 限流 tok=%s" % self._tag())
             return self._send_json(429, {"error": {
@@ -635,6 +692,7 @@ def main():
         print("model-relay 拒绝启动：%s" % e, file=sys.stderr, flush=True)
         raise SystemExit(2)
     log("INFO", "已加载 %d 个令牌（互相隔离，日志只记指纹）" % len(reg))
+    _ensure_internal_key()
     if not UPSTREAM_KEY:
         log("WARN", "没有设置 UPSTREAM_KEY —— 只有上游不需要鉴权时才没问题。")
 
