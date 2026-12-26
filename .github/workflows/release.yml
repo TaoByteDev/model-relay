@@ -1,19 +1,39 @@
-name: release
+name: ci
 
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-release:
-    # 只有提交信息里带 [release] 或手动触发才发版，避免每次提交都动发行版
+  # 每次提交都跑：两个服务的行为测试（纯标准库，不需要任何依赖）
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compile check
+        run: python3 -m py_compile relay.py translate.py mock_upstream.py
+
+      - name: Behaviour tests
+        run: python3 -m unittest discover -s tests -v
+
+  # 只有提交信息带 [release] 或手动触发才发版。
+  # 版本号从 packaging/debian/control 读，不再手改这里：
+  # 改一处 control，tag、附件名、包内版本全跟着走。
+  release:
+    needs: test
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      contains(github.event.head_commit.message, '[release]')
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[release]'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +41,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+
+      - name: Read version from debian/control
+        id: ver
+        run: |
+          V=$(sed -n 's/^Version: *//p' packaging/debian/control | head -1)
+          if [ -z "$V" ]; then echo "control 里没有 Version:"; exit 1; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "这次发 v$V"
+
+      - name: Check versions are in sync
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -e
+          grep -q "^VERSION = \"$V\"" relay.py
+          grep -q "^VERSION = \"$V\"" translate.py
+          grep -q "^const version = \"$V\"" client/main.go
+          echo "relay.py / translate.py / client 版本一致：$V"
 
       - name: Build packages
         run: |
@@ -31,48 +69,47 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.2.0
-          name: model-relay v1.2.0
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: model-relay v${{ steps.ver.outputs.version }}
           body: |
             ## 两个文件，装完就能用
 
             **Ubuntu（公司那台）**
             ```bash
-            sudo dpkg -i model-relay_1.2.0_all.deb
+            sudo dpkg -i model-relay_${{ steps.ver.outputs.version }}_all.deb
             sudo model-relay setup
             ```
-            `setup` 问几个问题（上游地址、上游 key、要哪些模型、开不开翻译层），然后把**接入地址**和**令牌**打出来。
 
             **Windows（你那台）**
 
-            双击 `modelrelay.exe`，它会自动扫局域网里的中继；扫不到就填 Tailscale 的名字或地址，粘令牌，四项自检全绿就配好了。
+            双击 `modelrelay.exe`，自动扫局域网里的中继；扫不到就填 Tailscale 名字或地址，粘令牌，四项自检全绿就配好了。
 
-            ## 两种接入方式
+            ## 这一版是安全整改
 
-            - **同一个局域网**：自动发现，零输入，走 `http://192.168.x.x:8080/v1`
-            - **远程**：装 Tailscale 后走 `http://<主机名>:8080/v1`，或 `http://100.x.y.z:8080/v1`
+            - **没令牌就不启动**：一个有效令牌都没有、或令牌文件读不出来，服务直接拒绝启动，退出码 2
+            - **翻译层共用同一套令牌**：8080 能过的令牌 8081 也能过，吊销一次两个端口同时失效，每分钟额度也是共用的
+            - **翻译默认用内网模型自己翻**：`TRANS_BACKEND=upstream`。用谷歌必须显式写 `google`，那等于把用户文本发给第三方
+            - **`/healthz` 只说自己活着**：不再吐上游地址
+            - **跨域默认关**：要浏览器直连就显式写 `CORS_ORIGIN`
+            - **可选 HTTPS**：`sudo model-relay tls on` 生成自签证书并自动接上，翻译层带证书验着连
+            - **修了转发丢查询串**：`?api-version=` 这类参数现在原样带给上游
+            - **看不懂的传输方式明确拒绝**：chunked 请求体回 411，不再静默丢体让上游收到空 JSON
+            - **翻译层有体积上限**：`TRANS_MAX_BODY_MB`，默认 32 MB
+            - **流式收尾不丢**：上游的 `finish_reason` 和 `usage` 会穿过翻译层
 
-            两个入口是同一个服务，同时可用。令牌是必须的，没有令牌一律 401。
-
-            ## 这一版新加的：令牌分舱（一人一把钥匙，互相看不见）
+            ## 常用命令
 
             ```bash
             sudo model-relay token add 搭档 company-gpt-pro 60   # 名字 模型白名单 每分钟次数
-            sudo model-relay token list                          # 只看指纹，不显示令牌
-            sudo model-relay token rm 搭档                        # 立刻吊销
+            sudo model-relay token list                          # 只看指纹
+            sudo model-relay token rm 搭档                        # 立刻吊销（2 秒内生效，不用重启）
+            sudo model-relay doctor                              # 五项链路自查
+            sudo model-relay tls on                              # 开 HTTPS
+            sudo model-relay version                             # 看版本
             ```
 
-            - 每个令牌是独立身份：自己的名字、自己的模型白名单、自己的每分钟限额，谁用超了不影响别人
-            - 服务端**不存任何对话内容**，进程重启什么都不剩
-            - **访问日志默认关**：不记谁在什么时候问了几次，令牌在日志里只剩 6 位指纹
-            - `curl -H "Authorization: Bearer <令牌>" http://<地址>/whoami` 只回答你自己的这一份
-
-            ## 还有
-
-            - **连通性自查**：`sudo model-relay doctor` 五项逐条打勾——进程、本机端口、上游、能不能出外网、别人该访问哪个地址；红了就是那条路不通
-            - **翻译层**：`sudo model-relay translate on` 多开 8081，中文进中文出
-            - **probe**：`sudo model-relay probe` 探上游支不支持工具调用（接 Claude Code 用）
+            测试：`python3 -m unittest discover -s tests`
           files: |
             dist/modelrelay.exe
-            dist/model-relay_1.2.0_all.deb
+            dist/model-relay_${{ steps.ver.outputs.version }}_all.deb
           fail_on_unmatched_files: true
