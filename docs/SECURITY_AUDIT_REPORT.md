@@ -1,7 +1,7 @@
 # 安全审计报告（v1.2.2）
 
 - 审计对象：`TaoByteDev/model-relay`，main 分支，版本 1.2.2
-- 审计时 HEAD：`29c2f4a`之前（认证代码 commit `631f726`、文档 commit `28c69f0` 之后）
+- 审计时 HEAD：`28c69f0`（代码来自 `631f726` relay.py、`45fe194` client/main.go、`659d202` translate.py、`4f85c5e`/`881e5d3` 新增测试、`ca69bf4` 管理命令；之后的提交只是文档，不改代码）
 - 审计时间：2026-12-26
 - 审计人：本项目维护者（自审，不是第三方审计）
 - 环境：Linux 云主机，Python 3.12.11 / Go 1.23.0，非 root，无 systemd，无外网
@@ -35,7 +35,7 @@
 | 1 | 身份认证与授权 | 代码 + 测试 | 无令牌拒绝启动；非 `/healthz` 全部 401；多令牌隔离；`/whoami` 只看自己 | `VERIFIED` |
 | 2 | 令牌存储与日志脱敏 | 代码 + 实跑 | 令牌文件 640 root:model-relay；日志只 6 位指纹；无 prompt | `VERIFIED` |
 | 3 | HTTPS 证书验证（客户端） | 代码 + 真证书实测 | 三档：CA 完整校验 / 指纹固定 / 系统根。无条件跳过已删 | `VERIFIED`（自签 + 错配场景）；有效期校验缺失见 F-01 |
-| 4 | TLS 配置 | 代码 | 服务端最低 TLS1.2；无 TLS1.0/1.1；无弱套件显式开启 | `CODE_REVIEWED` |
+| 4 | TLS 配置 | 代码 | 服务端最低 TLS1.2；无 TLS1.0/1.1 | `CODE_REVIEWED` |
 | 5 | 上游地址校验 | 代码 | 上游只能来自 `relay.env`，不受请求控制；不存在 SSRF 到任意地址 | `CODE_REVIEWED` |
 | 6 | SSRF 风险 | 代码 | 同上；请求路径可含未规范化的 `..`（F-15，低） | `CODE_REVIEWED` |
 | 7 | DNS rebinding | 代码 | 无 Host 头校验（F-08）；但需 Bearer 令牌 + CORS 默认关 | `CODE_REVIEWED` |
@@ -43,8 +43,8 @@
 | 9 | 请求头转发 | 代码 | hop-by-hop/host/authorization/x-api-key 剔除；其余（含 Cookie）透传（F-07） | `VERIFIED`（部分） |
 | 10 | 请求体大小限制 | 代码 + 测试 | relay 32MB / translate 32MB，可配；读前 fail fast | `VERIFIED` |
 | 11 | SSE 流式 | 代码 + 实测 | `read1()` 逐块、chunked、`no-cache`、`X-Accel-Buffering:no`；翻译层补发 finish_reason/usage | `VERIFIED` |
-| 12 | 错误处理 | 代码 | 上游不可达 502；超时 504 路径（并发队列 429）；客户端断开不刷栈 | `CODE_REVIEWED` |
-| 13 | 并发与资源耗尽 | 代码 | `MAX_CONCURRENT=8` + 30s 排队；`LimitNOFILE=8192`；线程型服务（可控但有上限） | `CODE_REVIEWED` |
+| 12 | 错误处理 | 代码 | 上游不可达 502；并发队列满 429；客户端断开不刷栈 | `CODE_REVIEWED` |
+| 13 | 并发与资源耗尽 | 代码 | `MAX_CONCURRENT=8` + 30s 排队；`LimitNOFILE=8192`；线程型服务（有上限） | `CODE_REVIEWED` |
 | 14 | RPM 限流语义 | 代码 + 测试 | 一本账记在 relay；内部翻译不扣；伪造头照扣 | `VERIFIED` |
 | 15 | 消息角色区分 | 代码 + 实测 | 只翻 `role=user`；system/developer/assistant/tool 不动 | `VERIFIED` |
 | 16 | 翻译数据隐私边界 | 代码 | 默认 `upstream`（不出内网）；`google` 必显式（F-09：文本进 URL query） | `CODE_REVIEWED` |
@@ -86,7 +86,7 @@
 
 1. **F-01**（P2，约 10 行）：`VerifyConnection` 里加 `now.Before(NotBefore)||now.After(NotAfter)` 判定，过期就报错，并提示重新 `tls on`。这是真正的安全缺口。
 2. **F-12**（P2）：给客户端加 `main_test.go`，至少覆盖 `normalizePin` / `tlsFor` 三档 / `normBase` / `baseURL`，让证书逻辑不再只靠手工。
-3. **F-04**（P2）：向导加一个开关 `-noscan` 或改成先只扫本机网卡所在网段的前 254 个但限并发 32 + 总超时 3s；或首次运行先问一句“要扫局域网吗”。
+3. **F-04**（P2）：向导加开关 `-noscan`，或首次运行先问一句“要扫局域网吗”；并把并发降到 32。
 4. **F-03**（P3，一行注释）：改 `relay.env` 注释为“开机重建、已有则沿用”。
 5. **F-02**（P3）：README 示例改成 `<48位十六进制令牌>` 占位符。
 6. 其余 P3/P4 可选：Host 头白名单、google 改 POST 体、路径规范化、deb 签名。
@@ -119,8 +119,7 @@ cd client && go test ./...
    代码审查 + Windows 行为常识，不是实测。相关处一律标 `CODE_REVIEWED` / `NOT_VERIFIED`。
 2. **没有 root，没有抓包**。网络清单靠源码调用点 + 局部起服务实测（`ss`），
    没有全系统流量监控。
-3. **没有 systemd**。两个 unit 的沙箱选项（`ProtectSystem` 等）没有真实运行验证，
-   只能保证文件语法正确、字段合法。
+3. **没有 systemd**。两个 unit 的沙箱选项（`ProtectSystem` 等）没有真实运行验证。
 4. **出不了外网**。`google` 翻译后端的真实行为未验证，只验了配置分支与字段。
 5. **没有做真 `dpkg -i`**。安装/卸载只能靠读 postinst/prerm/postrm + `dpkg-deb` 结构核对。
 6. **自审**。不是第三方审计，没资格出具任何认证结论。
