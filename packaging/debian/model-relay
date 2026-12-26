@@ -22,6 +22,30 @@ get_val() {   # get_val KEY file
     grep -E "^$1=" "$2" 2>/dev/null | head -1 | cut -d= -f2-
 }
 
+set_val() {   # set_val KEY VALUE   —— 有就替换，没有就追加
+    local k="$1" v="$2"
+    touch "$ENVFILE"
+    if grep -qE "^$k=" "$ENVFILE" 2>/dev/null; then
+        sed -i "s|^$k=.*|$k=$v|" "$ENVFILE"
+    else
+        printf '%s=%s\n' "$k" "$v" >> "$ENVFILE"
+    fi
+    chmod 600 "$ENVFILE"
+}
+
+tls_on() { get_val TLS_CERT "$ENVFILE"; }      # 非空就是开着 HTTPS
+
+scheme_port() {   # 打印 http/https 和端口，给本机自检用
+    local port; port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-$PORT}
+    if [ -n "$(tls_on)" ]; then echo "https $port"; else echo "http $port"; fi
+}
+
+local_health() {  # 本机探活：-k 只对 127.0.0.1 自己用，不出网
+    local sp sch pt
+    sp=$(scheme_port); sch=${sp% *}; pt=${sp#* }
+    curl -fsS -k -m 5 "$sch://127.0.0.1:$pt/healthz" 2>/dev/null
+}
+
 lan_ip() {
     ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'
 }
@@ -29,6 +53,15 @@ lan_ip() {
 ts_ip() {
     ip -4 -o addr show tailscale0 2>/dev/null \
         | awk '{print $4}' | cut -d/ -f1 | head -1
+}
+
+first_token() {   # 本机自检用：优先 CLIENT_TOKEN，没有就拿令牌文件第一条
+    local t
+    t=$(get_val CLIENT_TOKEN "$ENVFILE")
+    if [ -z "$t" ] && [ -s "$TOKENS" ]; then
+        t=$(awk '!/^#/ && NF>=2 {print $2; exit}' "$TOKENS")
+    fi
+    printf '%s' "$t"
 }
 
 token_list_brief() {
@@ -48,18 +81,17 @@ show_urls() {
     lan=$(lan_ip)
     ts=$(ts_ip)
     token=$(get_val CLIENT_TOKEN "$ENVFILE")
-    local port
-    port=$(get_val LISTEN_PORT "$ENVFILE")
-    port=${port:-$PORT}
+    local sp sch port
+    sp=$(scheme_port); sch=${sp% *}; port=${sp#* }
 
     echo
-    c_ok "这个中继的接入地址："
-    [ -n "$lan" ] && echo "  局域网   http://$lan:$port/v1"
+    c_ok "这个中继的接入地址（$sch）："
+    [ -n "$lan" ] && echo "  局域网   $sch://$lan:$port/v1"
     if [ -n "$ts" ]; then
-        echo "  远程     http://$ts:$port/v1      （Tailscale）"
+        echo "  远程     $sch://$ts:$port/v1      （Tailscale）"
         local host
         host=$(hostname)
-        echo "  远程     http://$host:$port/v1      （MagicDNS，装了 Tailscale 的机器可直接用主机名）"
+        echo "  远程     $sch://$host:$port/v1      （MagicDNS，装了 Tailscale 的机器可直接用主机名）"
     else
         c_warn "  远程     没检测到 Tailscale。想外网用就装一个：curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up"
     fi
@@ -68,7 +100,7 @@ show_urls() {
     if systemctl is-active --quiet model-relay-translate 2>/dev/null; then
         echo
         c_ok "中文自动翻译入口（同一个服务，另一个端口）："
-        [ -n "$lan" ] && echo "  局域网   http://$lan:$tport/v1"
+        echo "  地址     http://$lan:$tport/v1   （翻译层对外仍是 HTTP，令牌同一套）"
         [ -n "$ts" ]  && echo "  远程     http://$ts:$tport/v1"
         echo "  （你说中文，它翻成英文去问模型，再把回答翻回中文；你说英文则原样透传）"
     fi
@@ -107,17 +139,21 @@ cmd_setup() {
         token=$(openssl rand -hex 24 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-48)
     fi
 
-    local port tport
+    local port tport cur_tls_cert cur_tls_key
     port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-$PORT}
     tport=$(get_val TRANS_PORT "$ENVFILE"); tport=${tport:-8081}
+    cur_tls_cert=$(get_val TLS_CERT "$ENVFILE")
+    cur_tls_key=$(get_val TLS_KEY "$ENVFILE")
 
     umask 077
     cat > "$ENVFILE" <<EOF
 # model-relay 配置 —— 这个文件里有真 key，权限必须是 600
+# 别手改这个文件，跑 sudo model-relay setup 让它帮你写
 UPSTREAM_BASE=$up
 UPSTREAM_KEY=$key
 # 令牌分舱：一个令牌一份身份，互不可见
 TOKENS_FILE=/etc/model-relay/tokens
+TOKENS_RELOAD_SEC=2
 CLIENT_TOKEN=$token
 LISTEN_HOST=0.0.0.0
 LISTEN_PORT=$port
@@ -132,11 +168,18 @@ RETRIES=2
 ACCESS_LOG=off
 LOG_TOKEN_NAME=0
 LOG_LEVEL=info
+# 浏览器跨域默认关：要开就写来源（逗号分隔），写 * 等于全放开
+CORS_ORIGIN=
+# 可选 HTTPS：sudo model-relay tls on 会自动填
+TLS_CERT=$cur_tls_cert
+TLS_KEY=$cur_tls_key
 TRANS_LISTEN=0.0.0.0
 TRANS_PORT=${tport:-8081}
 TRANS_MODE=auto
-TRANS_BACKEND=auto
+# upstream=内网模型自己翻（默认，不出内网）；google=谷歌翻译（文本会发给第三方）
+TRANS_BACKEND=upstream
 TRANS_MODEL=
+TRANS_MAX_BODY_MB=32
 EOF
     chmod 600 "$ENVFILE"
     chown root:root "$ENVFILE" 2>/dev/null || true
@@ -156,8 +199,8 @@ EOF
     if systemctl is-active --quiet "$SVC"; then
         c_ok "=== 装好了，服务已经在跑 ==="
         echo
-        echo "先在服务器本机验一下上游通不通："
-        if curl -fsS -m 5 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+        echo "先在服务器本机验一下自己通不通："
+        if [ -n "$(local_health)" ]; then
             c_ok "  网关自身正常"
         else
             c_warn "  网关没响应，看日志：journalctl -u $SVC -n 50"
@@ -179,6 +222,13 @@ EOF
             *)
                 systemctl disable --now model-relay-translate >/dev/null 2>&1
                 ;;
+        esac
+
+        echo
+        read -r -p "要不要开 HTTPS（自签证书，局域网内也加密）？[y/N]: " want_tls
+        case "$want_tls" in
+            y|Y|yes|YES) cmd_tls on ;;
+            *)           echo "  先不开也行：以后再开是 sudo model-relay tls on" ;;
         esac
     else
         c_err "服务没起来，看这个："
@@ -242,28 +292,31 @@ cmd_status() {
     systemctl status "$SVC" --no-pager -l 2>/dev/null | head -20
     echo
     echo "健康检查："
-    curl -s -m 5 "http://127.0.0.1:$(get_val LISTEN_PORT "$ENVFILE" || echo $PORT)/healthz" || echo "  （连不上）"
+    local_health || echo "  （连不上）"
     echo
 }
 
 cmd_test() {
     need_root test
-    local port token model
-    port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-$PORT}
-    token=$(get_val CLIENT_TOKEN "$ENVFILE")
+    local port token model sp sch base
+    sp=$(scheme_port); sch=${sp% *}; port=${sp#* }
+    base="$sch://127.0.0.1:$port"
+    token=$(first_token)
     model=$(get_val ALLOW_MODELS "$ENVFILE" | cut -d, -f1)
 
     echo "1) 健康检查"
-    curl -s -m 5 "http://127.0.0.1:$port/healthz"; echo
+    curl -s -k -m 5 "$base/healthz"; echo
     echo "2) 模型列表"
-    curl -s -m 10 -H "Authorization: Bearer $token" "http://127.0.0.1:$port/v1/models" \
+    curl -s -k -m 10 -H "Authorization: Bearer $token" "$base/v1/models" \
         | head -c 400; echo
     echo "3) 问一句"
     [ -z "$model" ] && model="test"
-    curl -s -m 60 -X POST "http://127.0.0.1:$port/v1/chat/completions" \
+    curl -s -k -m 60 -X POST "$base/v1/chat/completions" \
         -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
-        -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"说一句话\"}]}" \
+        -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"say hi\"}]}" \
         | head -c 400; echo
+    echo "4) 令牌身份"
+    curl -s -k -m 10 -H "Authorization: Bearer $token" "$base/whoami"; echo
 }
 
 cmd_translate() {
@@ -297,19 +350,20 @@ cmd_translate() {
 
 cmd_probe() {
     need_root probe
-    local token port
-    token=$(get_val CLIENT_TOKEN "$ENVFILE")
-    port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-8080}
+    local token sp sch port
+    token=$(first_token)
+    sp=$(scheme_port); sch=${sp% *}; port=${sp#* }
     printf "\033[36m%s\033[0m\n" "探一下上游模型支不支持「工具调用」（function calling）——Claude Code 全靠这个"
-    PORT_P="$port" TOKEN_P="$token" python3 - <<'PYEOF'
-import json, os, urllib.request
-base = "http://127.0.0.1:%s" % os.environ["PORT_P"]
+    BASE_P="$sch://127.0.0.1:$port" TOKEN_P="$token" python3 - <<'PYEOF'
+import json, os, ssl, urllib.request
+base = os.environ["BASE_P"]
+ctx = ssl._create_unverified_context()      # 本机自签证书，只探自己人
 tok  = os.environ["TOKEN_P"]
 def call(path, payload=None):
     data = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(base + path, data=data,
           headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=90) as r:
+    with urllib.request.urlopen(req, timeout=90, context=ctx) as r:
         return json.loads(r.read().decode())
 try:
     ms = call("/v1/models")
@@ -358,7 +412,7 @@ cmd_doctor() {
         c_err "1/5 中继没跑 —— journalctl -u $SVC -n 50"; bad=$((bad+1))
     fi
 
-    if curl -fsS -m 5 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+    if [ -n "$(local_health)" ]; then
         c_ok "2/5 本机能访问中继端口 $port"
     else
         c_err "2/5 本机都打不通 $port —— 服务没真的起来"; bad=$((bad+1))
@@ -381,12 +435,13 @@ cmd_doctor() {
     fi
 
     echo "5/5 别人该访问哪个地址："
-    [ -n "$lan" ] && echo "    局域网    http://$lan:$port/v1"
-    [ -n "$ts" ]  && echo "    远程      http://$ts:$port/v1"
+    local sch; sch=$(scheme_port); sch=${sch% *}
+    [ -n "$lan" ] && echo "    局域网    $sch://$lan:$port/v1"
+    [ -n "$ts" ]  && echo "    远程      $sch://$ts:$port/v1"
     [ -z "$ts" ]  && echo "    远程      没装 Tailscale（想远程就 sudo apt install tailscale 或跑官方脚本）"
     echo
     echo "  在 Windows 那边要验证，就跑："
-    [ -n "$lan" ] && echo "    curl http://$lan:$port/healthz"
+    [ -n "$lan" ] && echo "    curl ${sch}://$lan:$port/healthz    （自签证书就加 -k）"
     echo
 
     if [ "$bad" -eq 0 ]; then
@@ -395,6 +450,82 @@ cmd_doctor() {
         c_err "结论：有 $bad 项没过，按上面的红字逐条处理。"
         exit 1
     fi
+}
+
+cmd_tls() {
+    need_root tls
+    local dir; dir=$(dirname "$ENVFILE")/tls
+    local cert=$dir/relay.crt key=$dir/relay.key
+    case "${1:-status}" in
+        on)
+            if ! command -v openssl >/dev/null 2>&1; then
+                c_err "没装 openssl：sudo apt install openssl"; exit 1
+            fi
+            mkdir -p "$dir"
+            local lan ts host san
+            lan=$(lan_ip); ts=$(ts_ip); host=$(hostname)
+            san="DNS:localhost,DNS:${host:-model-relay},IP:127.0.0.1"
+            [ -n "$lan" ] && san="$san,IP:$lan"
+            [ -n "$ts" ]  && san="$san,IP:$ts"
+            if openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 825 \
+                    -keyout "$key" -out "$cert" -subj "/CN=${host:-model-relay}" \
+                    -addext "subjectAltName=$san" >/dev/null 2>&1; then
+                c_ok "证书生成好了（自签，825 天）：$cert"
+                echo "  覆盖的地址：$san"
+            else
+                c_err "生成证书失败"; exit 1
+            fi
+            chmod 750 "$dir"; chmod 600 "$key"; chmod 644 "$cert"
+            chown root:model-relay "$key" "$cert" 2>/dev/null || true
+            set_val TLS_CERT "$cert"
+            set_val TLS_KEY "$key"
+            # 翻译层走本机回环连 relay，HTTPS 下要拿这张自签证书去验
+            local port; port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-8080}
+            set_val RELAY_URL "https://127.0.0.1:$port"
+            set_val RELAY_CA "$cert"
+            systemctl restart "$SVC" >/dev/null 2>&1
+            systemctl try-restart model-relay-translate >/dev/null 2>&1
+            sleep 1
+            if [ -n "$(local_health)" ]; then
+                c_ok "已经切成 HTTPS（$(scheme_port | tr ' ' ':')）"
+                echo
+                c_warn "自签证书，客户端第一次连会提示不受信任："
+                echo "  Windows 上的 modelrelay.exe 会自动接受自签证书；"
+                echo "  用 curl 就加 -k；浏览器要先手动信任一次。"
+                show_urls
+            else
+                c_err "重启后探活失败，看：journalctl -u $SVC -n 30"; exit 1
+            fi
+            ;;
+        off)
+            set_val TLS_CERT ""
+            set_val TLS_KEY ""
+            local port; port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-8080}
+            set_val RELAY_URL "http://127.0.0.1:$port"
+            set_val RELAY_CA ""
+            systemctl restart "$SVC" >/dev/null 2>&1
+            systemctl try-restart model-relay-translate >/dev/null 2>&1
+            c_ok "已关 HTTPS，回到明文 HTTP（内网 + Tailscale 这段本来就有加密）"
+            ;;
+        *)
+            if [ -n "$(tls_on)" ]; then
+                c_ok "HTTPS：开着"
+                echo "  证书 $(get_val TLS_CERT "$ENVFILE")"
+                echo "  私钥 $(get_val TLS_KEY "$ENVFILE")"
+            else
+                c_warn "HTTPS：没开（走明文 HTTP，跨公网靠 Tailscale 那层加密）"
+                echo "  开：sudo model-relay tls on"
+            fi
+            ;;
+    esac
+}
+
+cmd_version() {
+    local pkg
+    pkg=$(dpkg-query -W -f='${Version}' model-relay 2>/dev/null)
+    echo "model-relay ${pkg:-unknown}"
+    echo "  relay.py     $(grep -m1 '^VERSION' /opt/model-relay/relay.py 2>/dev/null | cut -d'"' -f2)"
+    echo "  translate.py $(grep -m1 '^VERSION' /opt/model-relay/translate.py 2>/dev/null | cut -d'"' -f2)"
 }
 
 cmd_logs()  { need_root logs; journalctl -u "$SVC" -f; }
@@ -419,6 +550,10 @@ model-relay —— 内网模型服务中继
   sudo model-relay translate off    关翻译层
   sudo model-relay translate        看翻译层状态
   sudo model-relay doctor    连通性自查（红了就是那条路不通）
+  sudo model-relay tls on    开 HTTPS（自签证书，自动填进配置）
+  sudo model-relay tls off   关 HTTPS
+  sudo model-relay tls       看 HTTPS 状态
+  sudo model-relay version   看各方版本号
   sudo model-relay token add <名字>    新开一个令牌（给某个人）
   sudo model-relay token list          看有哪些令牌（只显示指纹）
   sudo model-relay token show <名字>   把某个令牌完整打出来
@@ -436,6 +571,8 @@ case "${1:-help}" in
     probe)  cmd_probe ;;
     doctor|check) cmd_doctor ;;
     token|tk)  cmd_token "${2:-list}" "${3:-}" "${4:-}" "${5:-0}" ;;
+    tls)       cmd_tls "${2:-status}" ;;
+    version|-v|--version) cmd_version ;;
     translate|tr) cmd_translate "${2:-status}" ;;
     logs)   cmd_logs ;;
     off)    cmd_off ;;
