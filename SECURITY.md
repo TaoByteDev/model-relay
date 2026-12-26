@@ -126,3 +126,153 @@ OK
 - Windows Go 客户端保留。
 - 仓库里没有任何真 key、真令牌、个人敏感信息（测试令牌是自造的 `TAAA…/UBBB…` 这种）。
 - 没有创建 Release。
+
+---
+
+# 1.2.2 第三轮整改报告
+
+本轮只修三类问题，不重写项目、不删功能、不发 Release。
+
+## 一、修改文件清单
+
+| 文件 | 性质 |
+| --- | --- |
+| `client/main.go` | 删掉无条件 `InsecureSkipVerify`；新增 `-ca` 完整校验、证书指纹固定、首次信任确认、`trust` 子命令；版本 1.2.2 |
+| `translate.py` | `rewrite_messages()` 只翻 `role=user`、`spoke_zh` 只看本轮；额度改为由 relay 统一记（`X-Relay-Quota`）；丢弃伪造头；版本 1.2.2 |
+| `relay.py` | 内部调用豁免额度 + `X-Relay-Quota` 单本账；内部凭据文件 `/run/model-relay/internal.key`；版本 1.2.2 |
+| `packaging/debian/control` | 版本 1.2.2 |
+| `packaging/debian/model-relay.service`、`model-relay-translate.service` | 加 `RuntimeDirectory=model-relay` / `RuntimeDirectoryMode=0750`（`ProtectSystem=strict` 下 `/run` 可写） |
+| `packaging/debian/relay.env` | 新增 `INTERNAL_KEY_FILE` |
+| `packaging/debian/model-relay` | 新增 `cert` 子命令（打 SHA-256 指纹）；`tls on` / `tls` 提示改成"客户端要核指纹"，不再说"exe 会自动接受" |
+| `relay.env.example` | 新增 `INTERNAL_KEY_FILE` |
+| `tests/test_roles.py`（新） | 10 项消息角色用例 |
+| `tests/test_quota.py`（新） | 6 项额度语义用例 |
+| `tests/test_relay.py`、`tests/test_translate.py` | 版本断言更新到 1.2.2（用例未删） |
+| `README.md` | 客户端证书验证、`cert`/`trust` 用法、RPM 语义表、49 项测试说明 |
+| `SECURITY.md` | 本节 |
+
+## 二、逐项修复
+
+### P1 Windows 客户端 HTTPS 证书验证
+
+| 问题 | 修复 |
+| --- | --- |
+| 无条件 `InsecureSkipVerify: true` | 删除。改为三档：`-ca` 走 `RootCAs` 完整校验（链 + 主机名）；`pin` 走指纹固定；都没有走系统根证书 |
+| 没有指定 CA 的能力 | `init -ca 证书.pem`，读不到 / 不是 PEM 直接报错退出 |
+| 自签证书怎么安全信任 | `VerifyConnection` 里 `sha256(叶子证书 DER)` 与已信任指纹做 `subtle.ConstantTimeCompare`，不一致返回错误，连接断开 |
+| 首次信任要展示指纹并确认 | 向导与 `init`（https 且没给 ca/pin 时）都先打印主体、签发者、有效期、SHA-256，问 `y` 才保存；回车默认拒绝、配置不落盘 |
+| 证书变更要报错 | 指纹不匹配时报"已信任 X / 这次收到 Y"，并提示用 `modelrelay trust` 显式重新确认；`trust` 拒绝时不动原配置 |
+| 不得为兼容自签重新无条件跳过 | 只有"取指纹给人看"这一次连接用 `InsecureSkipVerify`（不传任何数据），实际请求永远走 `newClient` 的那三档 |
+
+顺带说明：TLS 加密 ≠ 认对了人。指纹固定解决的是"这把证书是不是同一把"，`-ca` 解决的是"这张证书是不是可信 CA 签的"。两者都在 README 写清了边界。
+
+### P1 翻译层消息角色处理
+
+- `rewrite_messages()` 先扫出最后一条 `user` 的下标，只对 `role == "user"` 的文本（字符串，或 list 里 `type == "text"` 的部分）调翻译。
+- `system` / `developer` / `assistant` / `tool` 一律不动；`tool_calls`、`image_url` 等非文本部分原样保留。
+- `spoke_zh` 只取最后一条 user 是否被翻译（`MODE=always` 仍恒为 True），历史中文不再带偏本轮英文提问。
+- `MODE=auto/always/off` 语义不变。
+
+### P2 RPM 语义统一（这轮发现的不只是文档问题）
+
+调查结论：1.2.1 的"两个端口共用额度"只写在 README 里——两个进程各有自己的内存计数器，
+真实行为是"8080 算一份、8081 算一份"，额度实际翻倍。这是实现与描述不一致，属于要修的 bug。
+
+修复：**账只留一本，记在 relay.py**。
+
+- 外部请求 → 记 1 次。
+- 翻译层为了翻译额外调的请求 → 带 `X-Relay-Internal`，不记。
+- 翻译层替用户发出的那一次 → 额外带 `X-Relay-Quota: 1`，记 1 次。
+- 客户端伪造的 `X-Relay-Internal` / `X-Relay-Quota` 会被 `DROP_REQ` 丢掉；伪造内部头也照扣额度（有测试）。
+- 内部凭据 `/run/model-relay/internal.key` 自动生成，0600，开机重建、已有则沿用；生成失败只降级为"翻译也计一次"，不降级鉴权。
+
+## 三、新增测试
+
+`tests/test_roles.py`（10 项，直接调 `rewrite_messages`，翻译步骤打桩）：
+
+1. 中文 system 不被改写
+2. 中文 developer 不被改写
+3. 历史 assistant 不被改写
+4. tool 消息（含 `tool_call_id`）不被改写
+5. 当前 user 仍正常翻译
+6. 英文 user 不被历史中文误判（`spoke_zh=False`）
+7. 多轮里只改 user 两条、system/assistant 不动
+8. list 内容：text 被翻、image_url 原样
+9. assistant 的 `tool_calls` 与 `content: null` 保留
+10. `MODE=always` 仍只翻 user
+
+`tests/test_quota.py`（6 项，真起 relay + translate + mock 上游）：
+
+1. 内部凭据文件自动生成、权限 0600、长度 ≥ 32
+2. 伪造 `X-Relay-Internal` 不白嫖额度（第 3 次 429）
+3. 真内部调用在 8080 连续 5 次不被限（额度 2）
+4. 走 8081 两次都 200、第 3 次 429（内部翻译调用没多扣）
+5. 同一令牌 8081 一次 + 8080 一次后，第三次在 8081 被限（同一本账）
+6. 流式路径同样不受内部调用影响
+
+## 四、测试结果（本地实跑）
+
+```
+python3 -m py_compile relay.py translate.py tests/*.py     -> OK
+python3 -m unittest discover -s tests -v                    -> Ran 49 tests in 8.6s / OK
+cd client && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -> 产出 modelrelay.exe（约 5.8 MB）
+cd client && go vet ./...                                   -> 无输出
+./build.sh                                                  -> dist/model-relay_1.2.2_all.deb (24,680 B) + dist/modelrelay.exe (5,821,952 B)
+```
+
+原有 33 项全部保留且通过；新增 16 项全部通过。
+
+推送后在**远端代码**上又复验了一次（`git clone --depth 1` 到临时目录，不是本地副本）：
+
+```
+cd /tmp/rc && python3 -m py_compile relay.py translate.py tests/*.py   -> OK
+cd /tmp/rc && python3 -m unittest discover -s tests                    -> Ran 49 tests in 8.410s / OK
+```
+
+每个推上去的文件都用 `raw.githubusercontent.com` 拉回来跟本地 `diff` 对过，完全一致。
+
+客户端证书场景是单独手工实跑的（真起 HTTPS relay + 真证书）：
+
+| 场景 | 结果 |
+| --- | --- |
+| https 无 pin 无 ca | `x509: certificate signed by unknown authority`（正确的失败） |
+| 正确指纹 | 健康检查通 |
+| 错误指纹 | `证书指纹对不上：已信任 … 这次收到 …` |
+| 首信任输 `y` | 指纹入库，`证书校验 : 指纹固定 …` |
+| 首信任直接回车 | `没有信任证书，配置没保存`，config.json 不生成 |
+| 证书换了（同 pin） | 检查失败并提示 `modelrelay trust` |
+| `-ca` 指定证书 | 完整校验通过 |
+| `trust` 指纹没变 | "指纹没变，不用重新确认" |
+| `trust` 指纹变了输 `y` | 新旧指纹都打出来，确认后更新 |
+| `trust` 拒绝 | "没信任，配置没改"，原 pin 保留 |
+
+## 五、遗留风险
+
+1. **指纹固定不校验主机名**：自签证书的 CN/SAN 可能与实际地址不符，此时只认指纹。想同时验主机名就用 `-ca`。
+2. **首次信任靠人眼比对**：第一次那一眼对错了就全错（这是 TOFU 模型的固有代价，和 SSH 一样）。仓库里没法替你解决，只能靠 `model-relay cert` 让比对变简单。
+3. **内部凭据文件的安全边界**：`/run/model-relay/internal.key` 由 root 和 `model-relay` 组可读。舅舅如果在同一台机器上能拿到 root，他能伪造内部调用绕过额度统计——但他本来就能直接改代码，所以这不是新的信任面。真要分隔，得让他用普通账号、令牌文件按组隔离（尚未做，等确认）。
+4. **Google 翻译仍然会把文本发给第三方**，只是必须显式开，且 README 有黑体警告。本机环境出不了外网，`google` 后端**没法实测**，只验证了配置路径。
+5. **Actions 动态版本号写法仍未在真实 CI 验证过**（本地跑不了 GitHub Actions）。本轮没改 workflow。
+6. **systemd 单元没法在本机实际跑**（容器里没有 systemd）。`RuntimeDirectory` 是按 `ProtectSystem=strict` 的规则加的，deb 内容已核对，但没有做过真实 systemd 启动验证。
+7. 限量语义变了：1.2.1 实际上"两个口各算一份"，1.2.2 起"一本账"。用户感知是额度变紧（回到 README 承诺的行为），升级说明已在 README 写清。
+
+## 六、与 1.2.1 的 diff 摘要
+
+| 文件 | 变更 |
+| --- | --- |
+| client/main.go | +330 / -40（证书三档、指纹、trust、版本） |
+| translate.py | +40 / -30（角色处理、额度移交、丢弃伪造头） |
+| relay.py | +55 / -6（内部凭据、单本账） |
+| packaging/debian/model-relay | +30 / -3（cert 子命令、提示改写） |
+| packaging/debian/*.service | +4（RuntimeDirectory） |
+| packaging/debian/{control,relay.env}、relay.env.example | 版本与 `INTERNAL_KEY_FILE` |
+| tests/test_roles.py、tests/test_quota.py | 新增 16 项 |
+| README.md、SECURITY.md | 文档与本节 |
+
+## 七、工作纪律自查
+
+- 没重写整个项目，没删功能（流式、重试、并发闸门、自动发现、PowerShell、翻译层都在）。
+- 每条修改都有对应测试或实跑记录；没把没跑的写成通过（systemd、Actions、google 后端都明确标了"未验证"）。
+- 仍是纯标准库，新增测试只用 `unittest`。
+- 没提交任何真 key / 真令牌 / 证书私钥（测试用的是 `/tmp` 里现生成的临时证书）。
+- 没有创建 Release，等人工审查。
