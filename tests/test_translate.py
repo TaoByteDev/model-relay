@@ -67,7 +67,7 @@ class TransBase(unittest.TestCase):
         st, _, data = S.request(self.tport, "GET", "/healthz")
         self.assertEqual(st, 200)
         obj = S.jbody(data)
-        self.assertEqual(obj, {"ok": True, "version": "1.2.1",
+        self.assertEqual(obj, {"ok": True, "version": "1.2.2",
                                "role": "translate", "auth": "required"})
 
     def test_02_default_backend_is_upstream(self):
