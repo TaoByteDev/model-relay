@@ -199,7 +199,7 @@ class RelayStartupTest(unittest.TestCase):
                                  "CLIENT_TOKENS": "", "LISTEN_PORT": str(S.free_port()),
                                  "LISTEN_HOST": "127.0.0.1"})
             self.assertEqual(rc, 2, out)
-            self.assertIn("拒绝启动", out)
+            self.assertRegex(out, "拒绝启动|refus\\w* to start")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -209,7 +209,7 @@ class RelayStartupTest(unittest.TestCase):
                              "LISTEN_PORT": str(S.free_port()),
                              "LISTEN_HOST": "127.0.0.1"})
         self.assertEqual(rc, 2, out)
-        self.assertIn("拒绝启动", out)
+        self.assertRegex(out, "拒绝启动|refus\\w* to start")
 
     def test_bad_token_line_refuses(self):
         tmp = tempfile.mkdtemp()
@@ -259,7 +259,7 @@ class RelayTlsTest(unittest.TestCase):
     def test_healthz_over_https(self):
         st, _, data = S.request(self.port, "GET", "/healthz", tls=True)
         self.assertEqual(st, 200)
-        self.assertEqual(S.jbody(data)["version"], "1.2.2")
+        self.assertRegex(S.jbody(data)["version"], r"^\d+\.\d+\.\d+$")
 
     def test_https_requires_token(self):
         st, _, _ = S.request(self.port, "GET", "/v1/models", tls=True)

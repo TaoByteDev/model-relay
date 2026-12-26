@@ -40,7 +40,7 @@ from urllib.parse import urlsplit
 
 import relay as core          # 同一份令牌表、同一套鉴权、同一套指纹算法
 
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 
 
 def _env(name, default=""):
@@ -83,13 +83,88 @@ DROP_RESP = HOP | {"content-length", "transfer-encoding"}
 _log_lock = threading.Lock()
 
 
+# ---------------------------------------------------------------- 界面语言
+# MR_LANG=zh / zh-CN 用中文；其它（含默认 en）用英文。
+# 只翻"人看的文案"，响应结构、字段名、状态码不动。
+LANG = _env("MR_LANG", "en").lower()
+LANG_EN = not LANG.startswith("zh")
+
+_EN = {
+    "google 返回空": "google returned an empty result",
+    "upstream 返回空": "upstream returned an empty result",
+    "google 熔断中（%ds 后再试）": "google circuit is open (retry in %ds)",
+    "翻译失败（%s），这句原样返回：%s":
+        "translation failed (%s); returning this sentence unchanged: %s",
+    "已显式开启 Google 翻译：用户的文本会发给 translate.googleapis.com（第三方）":
+        "Google translation explicitly enabled: user text will be sent to "
+        "translate.googleapis.com (a third party)",
+    "TRANS_BACKEND=%s 不认识，按 upstream 走":
+        "unknown TRANS_BACKEND=%s, falling back to upstream",
+    "translate %s 监听 %s:%d  mode=%s backend=%s":
+        "translate %s listening on %s:%d  mode=%s backend=%s",
+    "Content-Length 不能为负": "Content-Length must not be negative",
+    "Content-Length 不是数字": "Content-Length is not a number",
+    "请求体比 Content-Length 短": "request body is shorter than Content-Length",
+    "请求体超过 %d MB": "request body exceeds %d MB",
+    "不支持 %s 请求体，请带 Content-Length 发送":
+        "unsupported request body (%s); send it with Content-Length",
+    "token 不对": "invalid token",
+    "只转发 /v1/*": "only /v1/* is proxied",
+    "回包改写失败: %s": "response rewrite failed: %s",
+    "转发失败: %s": "forwarding failed: %s",
+    "流式转发异常: %s": "stream forwarding error: %s",
+    "连不上 relay：%s": "cannot reach relay: %s",
+    "relay 返回 %d": "relay returned %d",
+    "拒绝启动：%s": "refusing to start: %s",
+    "model-relay-translate 拒绝启动：%s": "model-relay-translate refuses to start: %s",
+}
+
+
+def _tpl(pattern):
+    out, i = "", 0
+    for m in re.finditer(r"%[sdr]", pattern):
+        out += re.escape(pattern[i:m.start()])
+        out += r"(-?\d+)" if m.group() == "%d" else r"(.*?)"
+        i = m.end()
+    return out + re.escape(pattern[i:])
+
+
+_EN_EXACT = {k: v for k, v in _EN.items() if "%" not in k}
+_EN_TPL = [(re.compile("^" + _tpl(k) + "$"), v)
+           for k, v in _EN.items() if "%" in k]
+
+
+def T(msg):
+    if not LANG_EN or not isinstance(msg, str) or not msg:
+        return msg
+    hit = _EN_EXACT.get(msg)
+    if hit is not None:
+        return hit
+    for rx, en in _EN_TPL:
+        m = rx.match(msg)
+        if not m:
+            continue
+        args = list(m.groups())
+        pos = 0
+
+        def sub(mm):
+            nonlocal pos
+            if pos >= len(args):
+                return mm.group()
+            v = args[pos]
+            pos += 1
+            return T(v)
+        return re.sub(r"%[sdr]", sub, en)
+    return msg
+
+
 def log(level, msg):
     if LOG_LEVEL == "quiet":
         return
     if LOG_LEVEL == "error" and level != "ERROR":
         return
     with _log_lock:
-        print("%s %-5s %s" % (time.strftime("%H:%M:%S"), level, msg), flush=True)
+        print("%s %-5s %s" % (time.strftime("%H:%M:%S"), level, T(msg)), flush=True)
 
 
 _ikey = {"v": "", "ts": 0.0}
@@ -338,6 +413,10 @@ class Trans(BaseHTTPRequestHandler):
         pass
 
     def _json(self, code, obj):
+        if LANG_EN and isinstance(obj, dict):
+            err = obj.get("error")
+            if isinstance(err, dict):
+                err["message"] = T(err["message"])
         b = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -684,7 +763,7 @@ def main():
         core.STORE.require()
     except core.TokenConfigError as e:
         log("ERROR", "拒绝启动：%s" % e)
-        print("model-relay-translate 拒绝启动：%s" % e, file=sys.stderr, flush=True)
+        print(T("model-relay-translate 拒绝启动：%s") % e, file=sys.stderr, flush=True)
         raise SystemExit(2)
 
     if BACKEND not in ("upstream", "google", "none"):

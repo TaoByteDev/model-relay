@@ -26,6 +26,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import ssl
@@ -35,7 +36,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 
 
 # ---------------------------------------------------------------- 配置读取
@@ -98,12 +99,110 @@ SEM = threading.BoundedSemaphore(MAX_CONCURRENT)
 _log_lock = threading.Lock()
 
 
+# ---------------------------------------------------------------- 界面语言
+# MR_LANG=zh / zh-CN 用中文；其它（含默认 en）用英文。
+# 只影响"人看的文案"：日志、提示、HTTP 错误里的 message。
+# 响应结构、字段名、状态码一律不动，两种语言下 API 完全一样。
+LANG = _env("MR_LANG", "en").lower()
+LANG_EN = not LANG.startswith("zh")
+
+# 中文原句 -> 英文。占位符按顺序对应（%s / %d / %r）。
+_EN = {
+    "读不了 TOKENS_FILE（%s）：%s": "cannot read TOKENS_FILE (%s): %s",
+    "TOKENS_FILE 不存在或读不到：%s": "TOKENS_FILE missing or unreadable: %s",
+    "TOKENS_FILE 第 %d 行格式不对（要「名字 令牌 模型 每分钟」）":
+        'TOKENS_FILE line %d is malformed (need "name token models rpm")',
+    "重读令牌失败，继续用上一次的：%s": "reload failed, keeping the previous table: %s",
+    "一个令牌都没有。没有令牌就拒绝启动，否则等于对外开放。"
+    "先跑 sudo model-relay token add <名字>":
+        "no tokens at all. Refusing to start (no tokens = wide open). "
+        "Run: sudo model-relay token add <name>",
+    "内部调用标记就绪：翻译层转发不重复计入 RPM":
+        "internal-call marker ready: translate-layer forwards do not double-count RPM",
+    "内部调用标记是空的，翻译层转发会重复计入 RPM":
+        "internal-call marker is empty: translate-layer forwards will double-count RPM",
+    "内部调用标记建不了（%s）：翻译层转发会重复计入 RPM":
+        "cannot create internal-call marker (%s): translate-layer forwards will double-count RPM",
+    "token 不对": "invalid token",
+    "429 限流 tok=%s": "429 rate limited tok=%s",
+    "429 排队超时 model=%s": "429 queue timeout model=%s",
+    "这个令牌每分钟次数用完了": "this token has used up its per-minute quota",
+    "只转发 /v1/* 路径": "only /v1/* paths are proxied",
+    "403 model=%s 不在白名单 tok=%s": "403 model=%s not in allowlist tok=%s",
+    "model %s 不在白名单": "model %s is not in this token's allowlist",
+    "并发已满，稍后再试": "too many concurrent requests, try later",
+    "不支持 %s 请求体，请带 Content-Length 发送":
+        "unsupported request body (%s); send it with Content-Length",
+    "Content-Length 不是数字": "Content-Length is not a number",
+    "Content-Length 不能为负": "Content-Length must not be negative",
+    "请求体比 Content-Length 短": "request body is shorter than Content-Length",
+    "请求体超过 %d MB": "request body exceeds %d MB",
+    "连不上上游模型服务": "cannot reach the upstream model service",
+    "502 %s %s upstream 连不上 (%s) %dms":
+        "502 %s %s upstream unreachable (%s) %dms",
+    "处理请求异常 %r": "request handler crashed: %r",
+    "已加载 %d 个令牌（互相隔离，日志只记指纹）":
+        "loaded %d token(s) (isolated from each other; log shows fingerprints only)",
+    "没有设置 UPSTREAM_KEY —— 只有上游不需要鉴权时才没问题。":
+        "UPSTREAM_KEY is not set - fine only if the upstream needs no auth.",
+    "只配了 TLS_CERT / TLS_KEY 其中一个，HTTPS 没生效，仍用明文 HTTP":
+        "only one of TLS_CERT / TLS_KEY is set: HTTPS is off, still plain HTTP",
+    "relay %s 监听 %s:%d（%s） 访问日志=%s":
+        "relay %s listening on %s:%d (%s) access-log=%s",
+    "收到信号 %s，退出": "got signal %s, exiting",
+    "已关闭": "shut down",
+    "拒绝启动：%s": "refusing to start: %s",
+    "model-relay 拒绝启动：%s": "model-relay refuses to start: %s",
+}
+_EN_WORDS = {"开": "on", "关": "off"}
+
+
+def _tpl(pattern):
+    """带 %s/%d/%r 的中文模板 -> 匹配正则。"""
+    out, i = "", 0
+    for m in re.finditer(r"%[sdr]", pattern):
+        out += re.escape(pattern[i:m.start()])
+        out += r"(-?\d+)" if m.group() == "%d" else r"(.*?)"
+        i = m.end()
+    return out + re.escape(pattern[i:])
+
+
+_EN_EXACT = {k: v for k, v in _EN.items() if "%" not in k}
+_EN_TPL = [(re.compile("^" + _tpl(k) + "$"), v)
+           for k, v in _EN.items() if "%" in k]
+
+
+def T(msg):
+    """英文模式下把一句中文换成英文；认不出来就原样返回（不猜、不乱翻）。"""
+    if not LANG_EN or not isinstance(msg, str) or not msg:
+        return msg
+    hit = _EN_EXACT.get(msg)
+    if hit is not None:
+        return hit
+    for rx, en in _EN_TPL:
+        m = rx.match(msg)
+        if not m:
+            continue
+        args = [_EN_WORDS.get(g, g) for g in m.groups()]
+        pos = 0
+
+        def sub(mm):
+            nonlocal pos
+            if pos >= len(args):
+                return mm.group()
+            v = args[pos]
+            pos += 1
+            return T(v)
+        return re.sub(r"%[sdr]", sub, en)
+    return msg
+
+
 def log(level, msg):
     if LOG_LEVEL == "quiet":
         return
     if LOG_LEVEL == "error" and level != "ERROR":
         return
-    line = "%s %-5s %s" % (time.strftime("%H:%M:%S"), level, msg)
+    line = "%s %-5s %s" % (time.strftime("%H:%M:%S"), level, T(msg))
     with _log_lock:
         print(line, flush=True)
 
@@ -316,6 +415,11 @@ class Relay(BaseHTTPRequestHandler):
 
     # ---- 小工具 ----
     def _send_json(self, code, obj):
+        # 英文模式只翻 error.message 这一句；type 字段、结构、状态码都不动。
+        if LANG_EN and isinstance(obj, dict):
+            err = obj.get("error")
+            if isinstance(err, dict):
+                err["message"] = T(err["message"])
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -689,7 +793,7 @@ def main():
         reg = STORE.require()
     except TokenConfigError as e:
         log("ERROR", "拒绝启动：%s" % e)
-        print("model-relay 拒绝启动：%s" % e, file=sys.stderr, flush=True)
+        print(T("model-relay 拒绝启动：%s") % e, file=sys.stderr, flush=True)
         raise SystemExit(2)
     log("INFO", "已加载 %d 个令牌（互相隔离，日志只记指纹）" % len(reg))
     _ensure_internal_key()

@@ -25,7 +25,127 @@ import (
 	"time"
 )
 
-const version = "1.2.2"
+const version = "1.3.0"
+
+// ---------------------------------------------------------------- 界面语言
+// MR_LANG=zh / zh-CN 用中文；其它（含默认 en）用英文。
+// 只影响人看的提示，不影响配置格式、环境变量名、网络行为。
+var langEN = func() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("MR_LANG")))
+	return v == "" || !strings.HasPrefix(v, "zh")
+}()
+
+// 中文原句 -> 英文。格式串在 fmt 之前替换，%s/%d 原样对应。
+var enMap = map[string]string{
+	"  证书指纹没变：%s\n":           "  Certificate fingerprint unchanged: %s\n",
+	"     已信任指纹 %s\n":         "     trusted fingerprint %s\n",
+	"     这次收到   %s\n":        "     received now      %s\n",
+	"     证书主体   %s\n":        "     subject           %s\n",
+	"     有效期     %s → %s\n":  "     validity          %s -> %s\n",
+	"     签发者     %s\n":       "     issuer            %s\n",
+	"  !! 这台中继的证书换了，或者有人在冒充它": "  !! This relay's certificate changed, or someone is impersonating it",
+	"     要是在 Ubuntu 上刚重跑过 sudo model-relay tls on，这是正常的换证书：": "     If you just re-ran sudo model-relay tls on, this is a normal renewal:",
+	"     否则先别连，先问清楚那台机器谁在动。":                                 "     Otherwise do not connect: first find out who is touching that machine.",
+	"  这台中继用的是 HTTPS 自签证书。自签没有公共 CA 可验，":                      "  This relay uses a self-signed HTTPS certificate. There is no public CA to check it,",
+	"  所以这里把它的证书指纹打出来，你确认一次，以后只认这一把。":                         "  so here is its fingerprint: confirm once, and this exact certificate is trusted from then on.",
+	"  对一眼：在 Ubuntu 上跑  sudo model-relay cert  看是不是同一串。":      "  Compare: on the Ubuntu box run  sudo model-relay cert  and check it matches.",
+	"  客户端配置有问题：":                                             "  Client config is broken:",
+	"  [3/4] 跳过：拿不到模型名":                                       "  [3/4] skipped: cannot get the model name",
+	"用法: modelrelay init -base 192.168.1.23:8080 -token 你的令牌": "usage: modelrelay init -base 192.168.1.23:8080 -token YOUR_TOKEN",
+	"      https 中继：加 -ca 你的CA.pem（推荐）或让它问你要不要信任指纹":           "      https relay: add -ca your-ca.pem (recommended) or let it ask about pinning",
+	"CA 证书读不到:":                                               "cannot read CA cert:",
+	"\n没有信任证书，配置没保存：":                                         "\nno trust established, config not saved:",
+	"写配置失败:":                                                  "failed to write config:",
+	"配置已保存到:":                                                 "config saved to:",
+	"证书校验 : 用指定 CA 完整校验（":                                     "TLS check : full verification against the given CA (",
+	"证书校验 : 指纹固定":                                             "TLS check : fingerprint pinned",
+	"证书校验 : 系统根证书（自签会失败，需要先 trust）":                           "TLS check : system roots (self-signed fails; run trust first)",
+	"（已同时写入系统环境变量，新开的程序会自动读到）":                                "(also written to your user environment variables; newly started programs pick it up)",
+	"把上面两行填进 Cherry Studio / ChatBox / Cline 之类的":             "Put the two lines above into Cherry Studio / ChatBox / Cline or similar",
+	"「OpenAI 兼容」设置里就能用了。":                                     "under their \"OpenAI compatible\" settings and it works.",
+	"想再验一遍：modelrelay check":                                  "Re-check anytime: modelrelay check",
+	"还没配对。直接双击 modelrelay.exe 走向导，或先跑 modelrelay init。":       "Not paired yet. Double-click modelrelay.exe for the wizard, or run modelrelay init.",
+	"检查 %s\n":     "checking %s\n",
+	"\n%d 项没过。\n": "\n%d check(s) failed.\n",
+	"HTTPS 自签证书需要先确认一次指纹：modelrelay trust": "self-signed HTTPS needs a one-time fingerprint confirmation: modelrelay trust",
+	"\n全部通过，可以用了。":                         "\nall checks passed, ready to use.",
+	"还没配对。":                                "not paired yet.",
+	"当前是 HTTP，没有证书要管。":                     "currently plain HTTP, no certificate involved.",
+	"当前用指定 CA 校验（":                         "currently verifying against the given CA (",
+	"要换回指纹固定：modelrelay init -base":        "to switch back to pinning: modelrelay init -base",
+	"连不上:":          "cannot connect:",
+	"指纹没变，不用重新确认：":  "fingerprint unchanged, no need to re-confirm:",
+	"  已信任指纹":       "  trusted fingerprint",
+	"  当前证书   %s\n": "  current cert      %s\n",
+	"\n没信任，配置没改。":   "\nnot trusted, config unchanged.",
+	"\n已信任：":        "\ntrusted:",
+	"配置文件:":         "config file:",
+	"CA 证书 :":       "CA cert  :",
+	"证书指纹:":         "fingerprint:",
+	"证书校验: 系统根证书（自签会连不上，先 modelrelay trust）": "TLS check: system roots (self-signed will fail; run trust first)",
+	"=== model-relay 配对向导 v%s ===\n\n":       "=== model-relay setup wizard v%s ===\n\n",
+	"[1/3] 找中继...":        "[1/3] finding the relay...",
+	"      先扫局域网（约 2 秒）":  "      scanning the LAN first (~2s)",
+	"      找到了：":          "      found:",
+	"        0) 都不是，我手动输": "        0) none of these, I'll type it",
+	"      局域网里没扫到（可能是远程连接，或者中继不在同一网段）":            "      nothing on the LAN (maybe remote, or the relay is on another subnet)",
+	"      远程接入：填舅舅那台机器的 Tailscale 名字或地址":          "      remote: enter the Tailscale name or address of the Ubuntu box",
+	"      例如  uncle-pc  或  100.88.12.34":          "      e.g.  uncle-pc  or  100.88.12.34",
+	"      中继开了 HTTPS 就写成 https://uncle-pc:8080":   "      if the relay uses HTTPS write https://uncle-pc:8080",
+	"没填地址，退出。":                                     "no address given, exiting.",
+	"[2/3] 输令牌（Ubuntu 上跑 model-relay token 能看到）":   "[2/3] token (see: model-relay token on the Ubuntu box)",
+	"没填令牌，退出。":                                     "no token given, exiting.",
+	"\n证书这关没过：":                                    "\ncertificate step failed:",
+	"没有信任它，配置没保存。":                                 "not trusted, config not saved.",
+	"[3/3] 试一下通不通...":                              "[3/3] testing connectivity...",
+	"\n有 %d 项没过。地址或令牌大概有一个不对。\n":                   "\n%d check(s) failed. The address or the token is probably wrong.\n",
+	"改一下再试：modelrelay init -base <地址> -token <令牌>": "fix and retry: modelrelay init -base <address> -token <token>",
+	"\n按回车退出...":                                   "\nPress Enter to exit...",
+	"  确认信任这把证书 (y/N)":                             "  Trust this certificate? (y/N)",
+	"  信任这把证书 (y/N)":                               "  Trust this certificate? (y/N)",
+	"      选一个":                                    "      pick one",
+	"      地址":                                     "      address",
+	"      令牌":                                     "      token",
+	"读不到 CA 证书 %s：%v":                              "cannot read CA cert %s: %v",
+	"%s 里没有能用的 PEM 证书":                             "%s contains no usable PEM certificate",
+	"服务器没给证书":                                      "the server sent no certificate",
+	"证书指纹对不上：\n" +
+		"      已信任 %s\n      这次收到 %s\n" +
+		"      （真是换了证书就 modelrelay trust 重新确认；不是就别连）": "certificate fingerprint mismatch:\n" +
+		"      trusted %s\n      received now %s\n" +
+		"      (if the cert really was renewed run modelrelay trust; if not, do not connect)",
+	"地址看不懂：%s":          "cannot parse address: %s",
+	"连不上 %s 的 HTTPS：%v": "cannot reach HTTPS at %s: %v",
+	"证书指纹不匹配":           "certificate fingerprint does not match",
+	"没有确认，取消":           "not confirmed, cancelled",
+}
+
+func tr(s string) string {
+	if !langEN || s == "" {
+		return s
+	}
+	if v, ok := enMap[s]; ok {
+		return v
+	}
+	return s
+}
+
+func trArgs(a []any) []any {
+	out := make([]any, len(a))
+	for i, v := range a {
+		if s, ok := v.(string); ok {
+			out[i] = tr(s)
+		} else {
+			out[i] = v
+		}
+	}
+	return out
+}
+
+// say 系列 = fmt 系列 + 英文模式下翻一层文案
+func sayln(a ...any)          { fmt.Println(trArgs(a)...) }
+func sayp(a ...any)           { fmt.Print(trArgs(a)...) }
+func sayf(f string, a ...any) { fmt.Printf(tr(f), a...) }
 
 // ---------------------------------------------------------------- 证书信任
 // 三档，从紧到松：
@@ -85,11 +205,11 @@ func tlsFor(c cfg) (*tls.Config, error) {
 	if c.CAFile != "" {
 		pem, err := os.ReadFile(c.CAFile)
 		if err != nil {
-			return nil, fmt.Errorf("读不到 CA 证书 %s：%v", c.CAFile, err)
+			return nil, fmt.Errorf(tr("读不到 CA 证书 %s：%v"), c.CAFile, err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("%s 里没有能用的 PEM 证书", c.CAFile)
+			return nil, fmt.Errorf(tr("%s 里没有能用的 PEM 证书"), c.CAFile)
 		}
 		// 完整校验：链 + 主机名，一个都不省
 		return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, nil
@@ -103,13 +223,13 @@ func tlsFor(c cfg) (*tls.Config, error) {
 			InsecureSkipVerify: true,
 			VerifyConnection: func(cs tls.ConnectionState) error {
 				if len(cs.PeerCertificates) == 0 {
-					return fmt.Errorf("服务器没给证书")
+					return fmt.Errorf(tr("服务器没给证书"))
 				}
 				got := certPin(cs.PeerCertificates[0])
 				if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-					return fmt.Errorf("证书指纹对不上：\n"+
+					return fmt.Errorf(tr("证书指纹对不上：\n"+
 						"      已信任 %s\n      这次收到 %s\n"+
-						"      （真是换了证书就 modelrelay trust 重新确认；不是就别连）",
+						"      （真是换了证书就 modelrelay trust 重新确认；不是就别连）"),
 						fmtPin(want), fmtPin(got))
 				}
 				return nil
@@ -136,7 +256,7 @@ func newClient(timeout time.Duration, c cfg) (*http.Client, error) {
 func fetchCert(base string) (*x509.Certificate, error) {
 	u, err := url.Parse(base)
 	if err != nil || u.Hostname() == "" {
-		return nil, fmt.Errorf("地址看不懂：%s", base)
+		return nil, fmt.Errorf(tr("地址看不懂：%s"), base)
 	}
 	addr := u.Host
 	if u.Port() == "" {
@@ -151,7 +271,7 @@ func fetchCert(base string) (*x509.Certificate, error) {
 	defer conn.Close()
 	st := conn.ConnectionState()
 	if len(st.PeerCertificates) == 0 {
-		return nil, fmt.Errorf("服务器没给证书")
+		return nil, fmt.Errorf(tr("服务器没给证书"))
 	}
 	return st.PeerCertificates[0], nil
 }
@@ -164,44 +284,44 @@ func pinHTTPS(c cfg, quietWhenSame bool) (cfg, error) {
 	}
 	cert, err := fetchCert(c.Base)
 	if err != nil {
-		return c, fmt.Errorf("连不上 %s 的 HTTPS：%v", c.Base, err)
+		return c, fmt.Errorf(tr("连不上 %s 的 HTTPS：%v"), c.Base, err)
 	}
 	got := certPin(cert)
 
 	if c.Pin != "" {
 		if subtle.ConstantTimeCompare([]byte(normalizePin(c.Pin)), []byte(got)) == 1 {
 			if !quietWhenSame {
-				fmt.Printf("  证书指纹没变：%s\n", fmtPin(got))
+				sayf("  证书指纹没变：%s\n", fmtPin(got))
 			}
 			return c, nil
 		}
 		fmt.Println()
-		fmt.Println("  !! 这台中继的证书换了，或者有人在冒充它")
-		fmt.Printf("     已信任指纹 %s\n", fmtPin(normalizePin(c.Pin)))
-		fmt.Printf("     这次收到   %s\n", fmtPin(got))
-		fmt.Printf("     证书主体   %s\n", cert.Subject.String())
-		fmt.Printf("     有效期     %s → %s\n",
+		sayln("  !! 这台中继的证书换了，或者有人在冒充它")
+		sayf("     已信任指纹 %s\n", fmtPin(normalizePin(c.Pin)))
+		sayf("     这次收到   %s\n", fmtPin(got))
+		sayf("     证书主体   %s\n", cert.Subject.String())
+		sayf("     有效期     %s → %s\n",
 			cert.NotBefore.Format("2006-01-02"), cert.NotAfter.Format("2006-01-02"))
 		fmt.Println()
-		fmt.Println("     要是在 Ubuntu 上刚重跑过 sudo model-relay tls on，这是正常的换证书：")
+		sayln("     要是在 Ubuntu 上刚重跑过 sudo model-relay tls on，这是正常的换证书：")
 		fmt.Println("       modelrelay trust")
-		fmt.Println("     否则先别连，先问清楚那台机器谁在动。")
-		return c, fmt.Errorf("证书指纹不匹配")
+		sayln("     否则先别连，先问清楚那台机器谁在动。")
+		return c, fmt.Errorf(tr("证书指纹不匹配"))
 	}
 
 	fmt.Println()
-	fmt.Println("  这台中继用的是 HTTPS 自签证书。自签没有公共 CA 可验，")
-	fmt.Println("  所以这里把它的证书指纹打出来，你确认一次，以后只认这一把。")
-	fmt.Printf("     证书主体   %s\n", cert.Subject.String())
-	fmt.Printf("     签发者     %s\n", cert.Issuer.String())
-	fmt.Printf("     有效期     %s → %s\n",
+	sayln("  这台中继用的是 HTTPS 自签证书。自签没有公共 CA 可验，")
+	sayln("  所以这里把它的证书指纹打出来，你确认一次，以后只认这一把。")
+	sayf("     证书主体   %s\n", cert.Subject.String())
+	sayf("     签发者     %s\n", cert.Issuer.String())
+	sayf("     有效期     %s → %s\n",
 		cert.NotBefore.Format("2006-01-02"), cert.NotAfter.Format("2006-01-02"))
 	fmt.Printf("     SHA-256    %s\n", fmtPin(got))
 	fmt.Println()
-	fmt.Println("  对一眼：在 Ubuntu 上跑  sudo model-relay cert  看是不是同一串。")
-	ans := ask("  确认信任这把证书 (y/N)", "n")
+	sayln("  对一眼：在 Ubuntu 上跑  sudo model-relay cert  看是不是同一串。")
+	ans := ask(tr("  确认信任这把证书 (y/N)"), "n")
 	if a := strings.ToLower(strings.TrimSpace(ans)); a != "y" && a != "yes" {
-		return c, fmt.Errorf("没有确认，取消")
+		return c, fmt.Errorf(tr("没有确认，取消"))
 	}
 	c.Pin = got
 	return c, nil
@@ -369,7 +489,7 @@ func post(cl *http.Client, url, token string, body []byte) (*http.Response, erro
 func checkAll(c cfg) int {
 	cl, err := newClient(10*time.Second, c)
 	if err != nil {
-		fmt.Println("  客户端配置有问题：", err)
+		sayln("  客户端配置有问题：", err)
 		return 4
 	}
 	fail := 0
@@ -430,7 +550,7 @@ func checkAll(c cfg) int {
 	})
 
 	if model == "" {
-		fmt.Println("  [3/4] 跳过：拿不到模型名")
+		sayln("  [3/4] 跳过：拿不到模型名")
 		return fail + 1
 	}
 
@@ -556,15 +676,15 @@ func cmdInit(args []string) {
 	pin := fs.String("pin", "", "直接指定证书指纹（sha256 hex），跳过首次确认")
 	fs.Parse(args)
 	if *base == "" || *token == "" {
-		fmt.Println("用法: modelrelay init -base 192.168.1.23:8080 -token 你的令牌")
-		fmt.Println("      https 中继：加 -ca 你的CA.pem（推荐）或让它问你要不要信任指纹")
+		sayln("用法: modelrelay init -base 192.168.1.23:8080 -token 你的令牌")
+		sayln("      https 中继：加 -ca 你的CA.pem（推荐）或让它问你要不要信任指纹")
 		return
 	}
 	c := cfg{Base: normBase(*base, *port), Token: *token, Model: *model}
 	if *caFile != "" {
 		c.CAFile = *caFile
 		if _, err := os.Stat(c.CAFile); err != nil {
-			fmt.Println("CA 证书读不到:", err)
+			sayln("CA 证书读不到:", err)
 			return
 		}
 	}
@@ -576,13 +696,13 @@ func cmdInit(args []string) {
 	if isHTTPS(c.Base) && c.CAFile == "" && c.Pin == "" {
 		nc, err := pinHTTPS(c, false)
 		if err != nil {
-			fmt.Println("\n没有信任证书，配置没保存：", err)
+			sayln("\n没有信任证书，配置没保存：", err)
 			return
 		}
 		c = nc
 	}
 	if err := saveCfg(c); err != nil {
-		fmt.Println("写配置失败:", err)
+		sayln("写配置失败:", err)
 		return
 	}
 	finish(c, !*noenv)
@@ -595,160 +715,160 @@ func finish(c cfg, writeEnv bool) {
 		setEnv("OPENAI_API_BASE", baseURL(c))
 	}
 	fmt.Println()
-	fmt.Println("配置已保存到:", cfgPath())
+	sayln("配置已保存到:", cfgPath())
 	fmt.Println("--------------------------------------------------")
 	fmt.Println("Base URL :", baseURL(c))
 	fmt.Println("API Key  :", c.Token)
 	if isHTTPS(c.Base) {
 		if c.CAFile != "" {
-			fmt.Println("证书校验 : 用指定 CA 完整校验（", c.CAFile, "）")
+			sayln("证书校验 : 用指定 CA 完整校验（", c.CAFile, "）")
 		} else if c.Pin != "" {
-			fmt.Println("证书校验 : 指纹固定", fmtPin(c.Pin))
+			sayln("证书校验 : 指纹固定", fmtPin(c.Pin))
 		} else {
-			fmt.Println("证书校验 : 系统根证书（自签会失败，需要先 trust）")
+			sayln("证书校验 : 系统根证书（自签会失败，需要先 trust）")
 		}
 	}
 	if writeEnv {
-		fmt.Println("（已同时写入系统环境变量，新开的程序会自动读到）")
+		sayln("（已同时写入系统环境变量，新开的程序会自动读到）")
 	}
 	fmt.Println("--------------------------------------------------")
-	fmt.Println("把上面两行填进 Cherry Studio / ChatBox / Cline 之类的")
-	fmt.Println("「OpenAI 兼容」设置里就能用了。")
-	fmt.Println("想再验一遍：modelrelay check")
+	sayln("把上面两行填进 Cherry Studio / ChatBox / Cline 之类的")
+	sayln("「OpenAI 兼容」设置里就能用了。")
+	sayln("想再验一遍：modelrelay check")
 }
 
 func cmdCheck(args []string) {
 	c := loadCfg()
 	if c.Base == "" || c.Token == "" {
-		fmt.Println("还没配对。直接双击 modelrelay.exe 走向导，或先跑 modelrelay init。")
+		sayln("还没配对。直接双击 modelrelay.exe 走向导，或先跑 modelrelay init。")
 		return
 	}
-	fmt.Printf("检查 %s\n", c.Base)
+	sayf("检查 %s\n", c.Base)
 	if n := checkAll(c); n > 0 {
-		fmt.Printf("\n%d 项没过。\n", n)
+		sayf("\n%d 项没过。\n", n)
 		if isHTTPS(c.Base) && c.Pin == "" && c.CAFile == "" {
-			fmt.Println("HTTPS 自签证书需要先确认一次指纹：modelrelay trust")
+			sayln("HTTPS 自签证书需要先确认一次指纹：modelrelay trust")
 		}
 		os.Exit(1)
 	}
-	fmt.Println("\n全部通过，可以用了。")
+	sayln("\n全部通过，可以用了。")
 }
 
 // cmdTrust：证书换了以后重新确认一次指纹（问人，不自动接受）
 func cmdTrust(args []string) {
 	c := loadCfg()
 	if c.Base == "" {
-		fmt.Println("还没配对。")
+		sayln("还没配对。")
 		return
 	}
 	if !isHTTPS(c.Base) {
-		fmt.Println("当前是 HTTP，没有证书要管。")
+		sayln("当前是 HTTP，没有证书要管。")
 		return
 	}
 	if c.CAFile != "" {
-		fmt.Println("当前用指定 CA 校验（", c.CAFile, "），不需要指纹。")
-		fmt.Println("要换回指纹固定：modelrelay init -base", c.Base, "-token 你的令牌")
+		sayln("当前用指定 CA 校验（", c.CAFile, "），不需要指纹。")
+		sayln("要换回指纹固定：modelrelay init -base", c.Base, "-token 你的令牌")
 		return
 	}
 	old := normalizePin(c.Pin)
 	cert, err := fetchCert(c.Base)
 	if err != nil {
-		fmt.Println("连不上:", err)
+		sayln("连不上:", err)
 		return
 	}
 	got := certPin(cert)
 	if old != "" && old == got {
-		fmt.Println("指纹没变，不用重新确认：", fmtPin(got))
+		sayln("指纹没变，不用重新确认：", fmtPin(got))
 		return
 	}
 	fmt.Println()
 	if old != "" {
-		fmt.Println("  已信任指纹", fmtPin(old))
+		sayln("  已信任指纹", fmtPin(old))
 	}
-	fmt.Printf("  当前证书   %s\n", cert.Subject.String())
-	fmt.Printf("  有效期     %s → %s\n",
+	sayf("  当前证书   %s\n", cert.Subject.String())
+	sayf("  有效期     %s → %s\n",
 		cert.NotBefore.Format("2006-01-02"), cert.NotAfter.Format("2006-01-02"))
 	fmt.Printf("  SHA-256    %s\n", fmtPin(got))
 	fmt.Println()
-	fmt.Println("  对一眼：在 Ubuntu 上跑  sudo model-relay cert  看是不是同一串。")
-	if a := strings.ToLower(ask("  信任这把证书 (y/N)", "n")); a != "y" && a != "yes" {
-		fmt.Println("\n没信任，配置没改。")
+	sayln("  对一眼：在 Ubuntu 上跑  sudo model-relay cert  看是不是同一串。")
+	if a := strings.ToLower(ask(tr("  信任这把证书 (y/N)"), "n")); a != "y" && a != "yes" {
+		sayln("\n没信任，配置没改。")
 		return
 	}
 	c.Pin = got
 	if err := saveCfg(c); err != nil {
-		fmt.Println("写配置失败:", err)
+		sayln("写配置失败:", err)
 		return
 	}
-	fmt.Println("\n已信任：", fmtPin(got))
+	sayln("\n已信任：", fmtPin(got))
 }
 
 func cmdShow(args []string) {
 	c := loadCfg()
 	if c.Base == "" {
-		fmt.Println("还没配对。")
+		sayln("还没配对。")
 		return
 	}
 	t := c.Token
 	if len(t) > 8 {
 		t = t[:4] + "****" + t[len(t)-4:]
 	}
-	fmt.Println("配置文件:", cfgPath())
+	sayln("配置文件:", cfgPath())
 	fmt.Println("Base URL:", baseURL(c))
 	fmt.Println("Token   :", t)
 	if c.CAFile != "" {
-		fmt.Println("CA 证书 :", c.CAFile)
+		sayln("CA 证书 :", c.CAFile)
 	} else if c.Pin != "" {
-		fmt.Println("证书指纹:", fmtPin(c.Pin))
+		sayln("证书指纹:", fmtPin(c.Pin))
 	} else if isHTTPS(c.Base) {
-		fmt.Println("证书校验: 系统根证书（自签会连不上，先 modelrelay trust）")
+		sayln("证书校验: 系统根证书（自签会连不上，先 modelrelay trust）")
 	}
 }
 
 // ---------------------------------------------------------------- 向导
 func wizard() {
-	fmt.Printf("=== model-relay 配对向导 v%s ===\n\n", version)
+	sayf("=== model-relay 配对向导 v%s ===\n\n", version)
 	port := 8080
 
-	fmt.Println("[1/3] 找中继...")
-	fmt.Println("      先扫局域网（约 2 秒）")
+	sayln("[1/3] 找中继...")
+	sayln("      先扫局域网（约 2 秒）")
 	list := scan(port, 450*time.Millisecond)
 
 	var base string
 	if len(list) > 0 {
-		fmt.Println("      找到了：")
+		sayln("      找到了：")
 		for i, s := range list {
 			fmt.Printf("        %d) %s\n", i+1, s)
 		}
-		fmt.Println("        0) 都不是，我手动输")
-		sel := ask("      选一个", "1")
+		sayln("        0) 都不是，我手动输")
+		sel := ask(tr("      选一个"), "1")
 		idx := 0
 		fmt.Sscanf(sel, "%d", &idx)
 		if idx >= 1 && idx <= len(list) {
 			base = "http://" + list[idx-1]
 		}
 	} else {
-		fmt.Println("      局域网里没扫到（可能是远程连接，或者中继不在同一网段）")
+		sayln("      局域网里没扫到（可能是远程连接，或者中继不在同一网段）")
 	}
 
 	if base == "" {
 		fmt.Println()
-		fmt.Println("      远程接入：填舅舅那台机器的 Tailscale 名字或地址")
-		fmt.Println("      例如  uncle-pc  或  100.88.12.34")
-		fmt.Println("      中继开了 HTTPS 就写成 https://uncle-pc:8080")
-		v := ask("      地址", "")
+		sayln("      远程接入：填舅舅那台机器的 Tailscale 名字或地址")
+		sayln("      例如  uncle-pc  或  100.88.12.34")
+		sayln("      中继开了 HTTPS 就写成 https://uncle-pc:8080")
+		v := ask(tr("      地址"), "")
 		if v == "" {
-			fmt.Println("没填地址，退出。")
+			sayln("没填地址，退出。")
 			return
 		}
 		base = normBase(v, port)
 	}
 
 	fmt.Println()
-	fmt.Println("[2/3] 输令牌（Ubuntu 上跑 model-relay token 能看到）")
-	token := ask("      令牌", "")
+	sayln("[2/3] 输令牌（Ubuntu 上跑 model-relay token 能看到）")
+	token := ask(tr("      令牌"), "")
 	if token == "" {
-		fmt.Println("没填令牌，退出。")
+		sayln("没填令牌，退出。")
 		return
 	}
 
@@ -757,27 +877,48 @@ func wizard() {
 	// HTTPS：先把证书指纹给人看，确认了才往下走
 	nc, err := pinHTTPS(c, true)
 	if err != nil {
-		fmt.Println("\n证书这关没过：", err)
-		fmt.Println("没有信任它，配置没保存。")
+		sayln("\n证书这关没过：", err)
+		sayln("没有信任它，配置没保存。")
 		return
 	}
 	c = nc
 
 	fmt.Println()
-	fmt.Println("[3/3] 试一下通不通...")
+	sayln("[3/3] 试一下通不通...")
 	if n := checkAll(c); n > 0 {
-		fmt.Printf("\n有 %d 项没过。地址或令牌大概有一个不对。\n", n)
-		fmt.Println("改一下再试：modelrelay init -base <地址> -token <令牌>")
+		sayf("\n有 %d 项没过。地址或令牌大概有一个不对。\n", n)
+		sayln("改一下再试：modelrelay init -base <地址> -token <令牌>")
 		return
 	}
 	if err := saveCfg(c); err != nil {
-		fmt.Println("写配置失败:", err)
+		sayln("写配置失败:", err)
 		return
 	}
 	finish(c, true)
 }
 
 func usage() {
+	if langEN {
+		fmt.Printf(`model-relay client v%s
+
+Double-click = setup wizard
+
+  modelrelay            setup wizard
+  modelrelay check      self-test (4 checks)
+  modelrelay show       show current config
+  modelrelay trust      HTTPS cert changed: confirm the new fingerprint
+  modelrelay init -base 192.168.1.23:8080 -token xxx [-model m] [-noenv]
+  modelrelay init -base https://uncle-pc:8080 -token xxx -ca my-ca.pem
+  modelrelay version
+
+HTTPS: with -ca the chain is fully verified; without it, the SHA-256
+fingerprint of the self-signed cert is printed once for you to confirm,
+and every later connection is compared against it (mismatch = error).
+
+config file: %s
+`, version, cfgPath())
+		return
+	}
 	fmt.Printf(`model-relay 客户端 v%s
 
 双击直接跑 = 配对向导
@@ -801,7 +942,7 @@ func main() {
 	initConsole()
 	if len(os.Args) < 2 {
 		wizard()
-		fmt.Print("\n按回车退出...")
+		sayp("\n按回车退出...")
 		readLine()
 		return
 	}

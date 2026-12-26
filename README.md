@@ -1,5 +1,7 @@
 # model-relay
 
+**中文** ｜ [English](README.en.md)
+
 把公司内网那台 Ubuntu 上的模型服务，接成你自己的 OpenAI 接口。**装两个包就完事。**
 
 ```
@@ -14,19 +16,35 @@
 └──────────────────────┘                                  └────────────────┘
 ```
 
+## 语言 / Language
+
+默认英文（`MR_LANG` 不设就是 `en`）。想用中文就设 `MR_LANG=zh`：
+
+```bash
+# Ubuntu：写进 /etc/model-relay/relay.env
+MR_LANG=zh
+sudo systemctl restart model-relay model-relay-translate
+
+# Windows：设一次当前用户的变量（新开的窗口才生效）
+setx MR_LANG zh
+```
+
+只影响人看的文案：日志、HTTP 报错、向导提示。API 的字段名、结构、状态码
+一个字都不动，两种语言下客户端行为完全一样。
+
 ## 下载
 
 到 Releases 下两个文件：
 
 | 文件 | 装在哪 |
 | --- | --- |
-| `model-relay_1.2.2_all.deb` | 公司那台 Ubuntu |
+| `model-relay_1.3.0_all.deb` | 公司那台 Ubuntu |
 | `modelrelay.exe` | 你的 Windows |
 
 ## Ubuntu：两步
 
 ```bash
-sudo dpkg -i model-relay_1.2.2_all.deb
+sudo dpkg -i model-relay_1.3.0_all.deb
 sudo model-relay setup
 ```
 
@@ -257,7 +275,7 @@ Windows 端：向导或 `modelrelay trust` 会打同一串，两边对上才继�
 ## 从源码构建
 
 ```bash
-./build.sh          # 出了 dist/modelrelay.exe 和 dist/model-relay_1.2.2_all.deb
+./build.sh          # 出了 dist/modelrelay.exe 和 dist/model-relay_1.3.0_all.deb
 ```
 
 需要 Go 1.23+ 和 `dpkg-deb`。提交信息里带 `[release]` 推到 main，GitHub Actions 会自动把这两个文件发到 Releases。
