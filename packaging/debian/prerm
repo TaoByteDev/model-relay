@@ -1,6 +1,8 @@
 #!/bin/bash
 set -e
 if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+    systemctl stop model-relay-translate >/dev/null 2>&1 || true
+    systemctl disable model-relay-translate >/dev/null 2>&1 || true
     systemctl stop model-relay >/dev/null 2>&1 || true
     systemctl disable model-relay >/dev/null 2>&1 || true
 fi

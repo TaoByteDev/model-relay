@@ -1,0 +1,33 @@
+[Unit]
+Description=model-relay translate layer (中文进 -> 英文问模型 -> 中文出)
+After=network-online.target model-relay.service
+Wants=network-online.target model-relay.service
+
+[Service]
+Type=simple
+User=model-relay
+Group=model-relay
+WorkingDirectory=/opt/model-relay
+EnvironmentFile=/etc/model-relay/relay.env
+ExecStart=/usr/bin/python3 /opt/model-relay/translate.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

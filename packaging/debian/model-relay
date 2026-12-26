@@ -50,6 +50,15 @@ show_urls() {
     else
         c_warn "  远程     没检测到 Tailscale。想外网用就装一个：curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up"
     fi
+    local tport
+    tport=$(get_val TRANS_PORT "$ENVFILE"); tport=${tport:-8081}
+    if systemctl is-active --quiet model-relay-translate 2>/dev/null; then
+        echo
+        c_ok "中文自动翻译入口（同一个服务，另一个端口）："
+        [ -n "$lan" ] && echo "  局域网   http://$lan:$tport/v1"
+        [ -n "$ts" ]  && echo "  远程     http://$ts:$tport/v1"
+        echo "  （你说中文，它翻成英文去问模型，再把回答翻回中文；你说英文则原样透传）"
+    fi
     echo
     c_ok "配对令牌："
     echo "  $token"
@@ -119,6 +128,23 @@ EOF
             c_warn "  网关没响应，看日志：journalctl -u $SVC -n 50"
         fi
         show_urls
+        echo
+        read -r -p "要不要开「中文自动翻译层」？（你说中文，它翻成英文问模型，再翻回中文）[y/N]: " want_tr
+        case "$want_tr" in
+            y|Y|yes|YES)
+                systemctl enable --now model-relay-translate >/dev/null 2>&1
+                sleep 1
+                if systemctl is-active --quiet model-relay-translate; then
+                    c_ok "翻译层已开"
+                    show_urls
+                else
+                    c_warn "翻译层没起来，看：journalctl -u model-relay-translate -n 30"
+                fi
+                ;;
+            *)
+                systemctl disable --now model-relay-translate >/dev/null 2>&1
+                ;;
+        esac
     else
         c_err "服务没起来，看这个："
         journalctl -u "$SVC" -n 20 --no-pager
@@ -157,6 +183,83 @@ cmd_test() {
         | head -c 400; echo
 }
 
+cmd_translate() {
+    need_root translate
+    case "${1:-status}" in
+        on)
+            systemctl enable --now model-relay-translate >/dev/null 2>&1
+            sleep 1
+            if systemctl is-active --quiet model-relay-translate; then
+                c_ok "翻译层已开"
+                show_urls
+            else
+                c_err "没起来：journalctl -u model-relay-translate -n 30"
+                exit 1
+            fi
+            ;;
+        off)
+            systemctl disable --now model-relay-translate >/dev/null 2>&1
+            c_ok "翻译层已关，只剩原样入口（端口 8080）"
+            ;;
+        *)
+            if systemctl is-active --quiet model-relay-translate 2>/dev/null; then
+                c_ok "翻译层：运行中"
+                show_urls
+            else
+                c_warn "翻译层：未开启   开：sudo model-relay translate on"
+            fi
+            ;;
+    esac
+}
+
+cmd_probe() {
+    need_root probe
+    local token port
+    token=$(get_val CLIENT_TOKEN "$ENVFILE")
+    port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-8080}
+    printf "\033[36m%s\033[0m\n" "探一下上游模型支不支持「工具调用」（function calling）——Claude Code 全靠这个"
+    PORT_P="$port" TOKEN_P="$token" python3 - <<'PYEOF'
+import json, os, urllib.request
+base = "http://127.0.0.1:%s" % os.environ["PORT_P"]
+tok  = os.environ["TOKEN_P"]
+def call(path, payload=None):
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(base + path, data=data,
+          headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        return json.loads(r.read().decode())
+try:
+    ms = call("/v1/models")
+    ids = [m["id"] for m in ms.get("data", [])]
+except Exception as e:
+    print("  拿模型列表失败：%s" % e); raise SystemExit(1)
+if not ids:
+    print("  上游没返回模型列表，先在配置里填 ALLOW_MODELS"); raise SystemExit(1)
+m = ids[0]
+print("  用模型 %s 试一次带工具的请求……" % m)
+tool = {"type": "function", "function": {"name": "get_weather",
+        "description": "查某个城市的天气",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                       "required": ["city"]}}}
+try:
+    r = call("/v1/chat/completions", {"model": m, "messages": [
+        {"role": "user", "content": "What's the weather in Foshan? Use the tool."}],
+        "tools": [tool], "tool_choice": "auto"})
+except Exception as e:
+    print("  请求失败：%s" % e); raise SystemExit(1)
+msg = (r.get("choices") or [{}])[0].get("message") or {}
+tc = msg.get("tool_calls") or []
+if tc:
+    print("  结果：支持 ✔")
+    print("  它返回了：" + json.dumps(tc[0].get("function", {}), ensure_ascii=False)[:160])
+    print("  → Claude Code 可以把它当 agent 干活（下一步就能接）")
+else:
+    print("  结果：没有返回 tool_calls")
+    print("  它只回了一句：" + repr((msg.get("content") or "")[:100]))
+    print("  → 这个模型只能聊天，Claude Code 接上去也用不了工具")
+PYEOF
+}
+
 cmd_logs()  { need_root logs; journalctl -u "$SVC" -f; }
 
 cmd_off() {
@@ -174,6 +277,10 @@ model-relay —— 内网模型服务中继
   sudo model-relay token     只看令牌
   sudo model-relay test      本机三项测试
   sudo model-relay status    服务状态 + 健康检查
+  sudo model-relay probe     探一下上游模型支不支持工具调用（接 Claude Code 用）
+  sudo model-relay translate on     开翻译层（中文进中文出，端口 8081）
+  sudo model-relay translate off    关翻译层
+  sudo model-relay translate        看翻译层状态
   sudo model-relay logs      实时看日志
   sudo model-relay off       停用
 EOF
@@ -185,6 +292,8 @@ case "${1:-help}" in
     token)  cmd_token ;;
     status) cmd_status ;;
     test)   cmd_test ;;
+    probe)  cmd_probe ;;
+    translate|tr) cmd_translate "${2:-status}" ;;
     logs)   cmd_logs ;;
     off)    cmd_off ;;
     *)      cmd_help ;;

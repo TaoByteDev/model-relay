@@ -25,7 +25,9 @@ echo "    $OUT/modelrelay.exe  $(du -h "$OUT/modelrelay.exe" | cut -f1)"
 
 echo "==> 2/2 打 deb"
 cp relay.py                                   "$PKGROOT/opt/model-relay/relay.py"
+cp translate.py                               "$PKGROOT/opt/model-relay/translate.py"
 cp packaging/debian/model-relay.service       "$PKGROOT/lib/systemd/system/model-relay.service"
+cp packaging/debian/model-relay-translate.service "$PKGROOT/lib/systemd/system/model-relay-translate.service"
 cp packaging/debian/model-relay               "$PKGROOT/usr/bin/model-relay"
 cp packaging/debian/relay.env                 "$PKGROOT/etc/model-relay/relay.env"
 cp packaging/debian/control                   "$PKGROOT/DEBIAN/control"
@@ -35,11 +37,11 @@ cp packaging/debian/postrm                    "$PKGROOT/DEBIAN/postrm"
 
 chmod 755 "$PKGROOT/usr/bin/model-relay" \
           "$PKGROOT/DEBIAN/postinst" "$PKGROOT/DEBIAN/prerm" "$PKGROOT/DEBIAN/postrm"
-chmod 644 "$PKGROOT/opt/model-relay/relay.py" \
-          "$PKGROOT/lib/systemd/system/model-relay.service" "$PKGROOT/DEBIAN/control"
+chmod 644 "$PKGROOT/opt/model-relay/relay.py" "$PKGROOT/opt/model-relay/translate.py" \
+          "$PKGROOT/lib/systemd/system/model-relay.service" \
+          "$PKGROOT/lib/systemd/system/model-relay-translate.service" "$PKGROOT/DEBIAN/control"
 chmod 600 "$PKGROOT/etc/model-relay/relay.env"
 
-# 配置文件要当 conffile，升级时保留用户的 key
 echo "/etc/model-relay/relay.env" > "$PKGROOT/DEBIAN/conffiles"
 
 (

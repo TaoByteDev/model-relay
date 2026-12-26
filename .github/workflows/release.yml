@@ -22,6 +22,10 @@ jobs:
         with:
           go-version: '1.23'
 
+      - name: Read version
+        id: v
+        run: echo "ver=$(sed -n 's/^Version: *//p' packaging/debian/control | head -1)" >> "$GITHUB_OUTPUT"
+
       - name: Build packages
         run: |
           chmod +x build.sh
@@ -30,29 +34,34 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: model-relay v1.0.0
+          tag_name: v${{ steps.v.outputs.ver }}
+          name: model-relay v${{ steps.v.outputs.ver }}
           body: |
             ## 两个文件，装完就能用
 
             **Ubuntu（公司那台）**
             ```bash
-            sudo dpkg -i model-relay_1.0.0_all.deb
+            sudo dpkg -i model-relay_1.1.0_all.deb
             sudo model-relay setup
             ```
-            `setup` 问三个问题（上游地址、上游 key、允许的模型），然后把**接入地址**和**配对令牌**打出来。
+            `setup` 问两个问题（上游地址、上游 key），然后把**接入地址**和**配对令牌**打出来。
 
             **Windows（你那台）**
 
-            双击 `modelrelay.exe`，它会自动扫局域网里的中继；扫不到就填 Tailscale 的主机名或地址，粘令牌，四项自检全绿就配好了。
+            双击 `modelrelay.exe`，它会自动扫局域网里的中继；扫不到就填 Tailscale 的名字或地址，粘令牌，四项自检全绿就配好了。
 
             ## 两种接入方式
 
             - **同一个局域网**：自动发现，零输入，走 `http://192.168.x.x:8080/v1`
             - **远程**：装 Tailscale 后走 `http://<主机名>:8080/v1`，或 `http://100.x.y.z:8080/v1`
 
-            两个入口是同一个服务，同时可用。令牌是必须的，没令牌一律 401。
+            两个入口是同一个服务，同时可用。令牌是必须的，没有令牌一律 401。
+
+            ## 这一版新加的
+
+            - **翻译层**：`sudo model-relay translate on` 多开一个 8081，你说中文它翻成英文问模型，再把回答翻回中文；说英文则原样透传
+            - **probe**：`sudo model-relay probe` 探一下上游模型支不支持工具调用，决定 Claude Code 能不能接
           files: |
             dist/modelrelay.exe
-            dist/model-relay_1.0.0_all.deb
+            dist/model-relay_${{ steps.v.outputs.ver }}_all.deb
           fail_on_unmatched_files: true
