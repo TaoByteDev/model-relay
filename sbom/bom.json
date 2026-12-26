@@ -1,0 +1,61 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:6f1d0a3e-2b7c-4a58-9c31-0d5e8b4f2a19",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-26T00:00:00Z",
+    "tools": [
+      {
+        "vendor": "model-relay",
+        "name": "手工编写 + python3 -c json.load 校验",
+        "version": "1"
+      }
+    ],
+    "component": {
+      "type": "application",
+      "bom-ref": "pkg:generic/model-relay@1.2.2",
+      "name": "model-relay",
+      "version": "1.2.2",
+      "description": "内网模型转发网关（relay.py 8080 / translate.py 8081 / Windows 客户端 main.go）",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/TaoByteDev/model-relay"
+        }
+      ],
+      "properties": [
+        {
+          "name": "model-relay:runtime-dependency-policy",
+          "value": "Python 仅标准库；Go 仅标准库；deb 仅 Depends: python3 (>= 3.8), adduser, passwd"
+        },
+        {
+          "name": "model-relay:license-status",
+          "value": "仓库内无 LICENSE 文件，因此本 BOM 不声明许可证（不编造）"
+        }
+      ]
+    }
+  },
+  "components": [],
+  "dependencies": [
+    {
+      "ref": "pkg:generic/model-relay@1.2.2",
+      "dependsOn": []
+    }
+  ],
+  "annotations": [
+    {
+      "subjects": [
+        "pkg:generic/model-relay@1.2.2"
+      ],
+      "annotator": {
+        "component": {
+          "type": "application",
+          "name": "model-relay"
+        }
+      },
+      "timestamp": "2026-12-26T00:00:00Z",
+      "text": "components 为空是真实结果：本项目的运行时依赖为零（Python 标准库 + Go 标准库）。deb 的三个 Depends 属于发行版基础包（python3/adduser/passwd），不是本项目引入的第三方库；如需追查请用 dpkg-query，未在此处虚构条目。"
+    }
+  ]
+}
