@@ -22,6 +22,7 @@ relay.py —— 极简 OpenAI 兼容中继网关（只用 Python 标准库，零
 """
 
 import hmac
+import hashlib
 import http.client
 import json
 import os
@@ -34,7 +35,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-VERSION = "1.0.0"
+VERSION = "1.2.0"
 
 
 # ---------------------------------------------------------------- 配置读取
@@ -47,7 +48,11 @@ UPSTREAM_BASE = _env("UPSTREAM_BASE", "http://127.0.0.1:8000")
 UPSTREAM_KEY = _env("UPSTREAM_KEY")
 UPSTREAM_INSECURE = _env("UPSTREAM_INSECURE", "0") == "1"
 
-CLIENT_TOKEN = _env("CLIENT_TOKEN")
+CLIENT_TOKEN = _env("CLIENT_TOKEN")          # 老写法：单个令牌
+CLIENT_TOKENS = _env("CLIENT_TOKENS")        # 多令牌：名字:令牌,名字2:令牌2
+TOKENS_FILE = _env("TOKENS_FILE")            # 多令牌：一行一个，权限 600
+ACCESS_LOG = _env("ACCESS_LOG", "off").lower() in ("1", "on", "yes", "true")
+LOG_TOKEN_NAME = _env("LOG_TOKEN_NAME", "0") == "1"
 LISTEN_HOST = _env("LISTEN_HOST", "0.0.0.0")
 LISTEN_PORT = int(_env("LISTEN_PORT", "8080"))
 
@@ -87,6 +92,73 @@ def log(level, msg):
     line = "%s %-5s %s" % (time.strftime("%H:%M:%S"), level, msg)
     with _log_lock:
         print(line, flush=True)
+
+
+# ---------------------------------------------------------------- 令牌分舱
+# 每个令牌是独立的一份身份：自己的名字、自己的模型白名单、自己的每分钟限额。
+# 日志里只出现指纹（sha256 前 6 位），看不出是谁、更看不出令牌本身。
+def fp(token):
+    return hashlib.sha256((token or "").encode()).hexdigest()[:6]
+
+
+def _parse_models(s):
+    if not s or s.strip() in ("", "-"):
+        return None
+    return [m for m in (x.strip() for x in s.split(",")) if m] or None
+
+
+def load_tokens():
+    reg = {}
+
+    def add(name, token, models=None, rpm=0):
+        token = (token or "").strip()
+        if token:
+            reg[token] = {"name": name or "token", "models": models, "rpm": rpm}
+
+    if TOKENS_FILE:
+        try:
+            with open(TOKENS_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split()
+                    add(parts[0],
+                        parts[1] if len(parts) > 1 else "",
+                        _parse_models(parts[2]) if len(parts) > 2 else None,
+                        int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0)
+        except OSError as e:
+            log("ERROR", "读不了 TOKENS_FILE（%s）：%s" % (TOKENS_FILE, e))
+    for item in (x.strip() for x in CLIENT_TOKENS.split(",")):
+        if not item:
+            continue
+        if ":" in item:
+            n, t = item.split(":", 1)
+            add(n, t)
+        else:
+            add("token", item)
+    if CLIENT_TOKEN and CLIENT_TOKEN not in reg:   # 别把同一个令牌记两遍
+        add("default", CLIENT_TOKEN)
+    return reg
+
+
+TOKENS = load_tokens()
+_rl_lock = threading.Lock()
+_hits = {}          # 令牌 -> 最近一分钟的时间戳
+
+
+def rate_ok(token, rpm):
+    if not rpm:
+        return True
+    now = time.time()
+    with _rl_lock:
+        q = _hits.setdefault(token, [])
+        while q and now - q[0] > 60:
+            q.pop(0)
+        if len(q) >= rpm:
+            return False
+        q.append(now)
+        return True
 
 
 # ---------------------------------------------------------------- 处理器
@@ -129,10 +201,28 @@ class Relay(BaseHTTPRequestHandler):
             return h[7:].strip()
         return (self.headers.get("x-api-key") or "").strip()
 
+    ident = None
+    tok_fp = "-"
+    tok_raw = ""
+
     def _auth_ok(self):
-        if not CLIENT_TOKEN:
-            return True
-        return hmac.compare_digest(self._client_token(), CLIENT_TOKEN)
+        self.ident, self.tok_fp, self.tok_raw = None, "-", ""
+        if not TOKENS:
+            return True                     # 一个令牌都没配，等于不鉴权
+        got = self._client_token()
+        for t, info in TOKENS.items():
+            if hmac.compare_digest(got, t):
+                self.ident, self.tok_fp, self.tok_raw = info, fp(t), t
+                return True
+        return False
+
+    def _tag(self):
+        """日志里显示的身份标签：默认只有指纹，开了 LOG_TOKEN_NAME 才带名字"""
+        if self.ident is None:
+            return "-"
+        if LOG_TOKEN_NAME:
+            return "%s/%s" % (self.ident.get("name", "token"), self.tok_fp)
+        return self.tok_fp
 
     def _connect(self):
         if SCHEME == "https":
@@ -181,9 +271,29 @@ class Relay(BaseHTTPRequestHandler):
             })
 
         if not self._auth_ok():
-            log("WARN", "401 %s %s %s" % (self.client_address[0], method, path))
+            if ACCESS_LOG:
+                log("WARN", "401 %s %s %s" % (self.client_address[0], method, path))
             return self._send_json(401, {"error": {
                 "message": "token 不对", "type": "auth_error"}})
+
+        # 每个令牌自己的每分钟限额，别人用超了不影响你
+        if self.ident and not rate_ok(self.tok_raw, self.ident.get("rpm") or 0):
+            if ACCESS_LOG:
+                log("WARN", "429 限流 tok=%s" % self._tag())
+            return self._send_json(429, {"error": {
+                "message": "这个令牌每分钟次数用完了", "type": "rate_limited"}})
+
+        # 自证：我这个令牌是谁、能碰哪些模型（只回答持有者自己）
+        if path == "/whoami":
+            me = self.ident or {}
+            return self._send_json(200, {
+                "token_fp": self._tag(),
+                "name": me.get("name", "no-auth"),
+                "models": me.get("models") or ALLOW_MODELS or "all",
+                "rpm": me.get("rpm") or 0,
+                "isolated": True,
+                "note": "只能看到自己这一份，别的令牌的名字、白名单、用量都不对外",
+            })
 
         if not (path == "/v1" or path.startswith("/v1/")):
             return self._send_json(404, {"error": {
@@ -217,8 +327,10 @@ class Relay(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        if ALLOW_MODELS and model and model not in ALLOW_MODELS:
-            log("WARN", "403 model=%s 不在白名单" % model)
+        allow = (self.ident or {}).get("models") or ALLOW_MODELS
+        if allow and model and model not in allow:
+            if ACCESS_LOG:
+                log("WARN", "403 model=%s 不在白名单 tok=%s" % (model, self._tag()))
             return self._send_json(403, {"error": {
                 "message": "model %s 不在白名单" % model, "type": "model_denied"}})
 
@@ -325,9 +437,10 @@ class Relay(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        ms = int((time.time() - t0) * 1000)
-        log("INFO", "%s %s model=%s status=%d %dB %dms"
-            % (method, path, model or "-", resp.status, sent, ms))
+        if ACCESS_LOG:
+            ms = int((time.time() - t0) * 1000)
+            log("INFO", "%s %s model=%s status=%d %dB %dms tok=%s"
+                % (method, path, model or "-", resp.status, sent, ms, self._tag()))
 
 
 # ---------------------------------------------------------------- 启动
@@ -345,9 +458,11 @@ class RelayServer(ThreadingHTTPServer):
 
 
 def main():
-    if not CLIENT_TOKEN:
-        log("WARN", "没有设置 CLIENT_TOKEN —— 任何能连到这台机器的人都能白用。"
-                   "建议: export CLIENT_TOKEN=$(openssl rand -hex 24)")
+    if not TOKENS:
+        log("WARN", "一个令牌都没配 —— 任何能连到这台机器的人都能白用。"
+                   "跑 sudo model-relay token add <名字> 生成一个")
+    elif len(TOKENS) > 1:
+        log("INFO", "已加载 %d 个令牌（互相隔离，日志只记指纹）" % len(TOKENS))
     if not UPSTREAM_KEY:
         log("WARN", "没有设置 UPSTREAM_KEY —— 只有上游不需要鉴权时才没问题。")
 
@@ -361,8 +476,9 @@ def main():
     signal.signal(signal.SIGTERM, _bye)
     signal.signal(signal.SIGINT, _bye)
 
-    log("INFO", "relay %s 监听 %s:%d  ->  %s"
-        % (VERSION, LISTEN_HOST, LISTEN_PORT, UPSTREAM_BASE))
+    log("INFO", "relay %s 监听 %s:%d  ->  %s   访问日志=%s"
+        % (VERSION, LISTEN_HOST, LISTEN_PORT, UPSTREAM_BASE,
+           "开" if ACCESS_LOG else "关"))
     try:
         httpd.serve_forever(poll_interval=0.5)
     finally:
