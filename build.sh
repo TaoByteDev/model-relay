@@ -8,7 +8,20 @@ VER=${VER:-1.0.0}
 OUT=dist
 PKGROOT=build/model-relay_${VER}_all
 
-echo "==> 版本 $VER"
+# 版本一致性：relay.py / translate.py / 客户端必须和 control 里一致，不然发出去的包自相矛盾
+for f in relay.py translate.py; do
+    got=$(sed -n 's/^VERSION *= *"\(.*\)"/\1/p' "$f" | head -1)
+    if [ "$got" != "$VER" ]; then
+        echo "!! $f 版本是 $got，control 里是 $VER（先统一再打包）" >&2
+        exit 1
+    fi
+done
+got=$(sed -n 's/^const version = "\(.*\)"/\1/p' client/main.go | head -1)
+if [ "$got" != "$VER" ]; then
+    echo "!! client/main.go 版本是 $got，control 里是 $VER" >&2
+    exit 1
+fi
+echo "==> 版本 $VER（relay / translate / client 一致）"
 rm -rf "$OUT" build
 mkdir -p "$OUT" "$PKGROOT"/{DEBIAN,opt/model-relay,lib/systemd/system,usr/bin,etc/model-relay}
 

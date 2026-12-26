@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"os"
@@ -19,7 +20,23 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.2.1"
+
+var warnedSelfSigned bool
+
+// newClient：https 时对自签证书网开一面（自签本来就没人签，硬校验等于连不上）。
+// 流量照旧加密，只是防不了"有人冒充这台中继"。第一次会明说一句，不闷声降级。
+func newClient(timeout time.Duration, base string) *http.Client {
+	tr := &http.Transport{}
+	if strings.HasPrefix(strings.ToLower(base), "https://") {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		if !warnedSelfSigned {
+			warnedSelfSigned = true
+			fmt.Println("  ! HTTPS 自签证书：已跳过证书校验（流量仍加密，防不了冒充这台机器）")
+		}
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
 
 type cfg struct {
 	Base  string `json:"base"`
@@ -186,7 +203,7 @@ func post(cl *http.Client, url, token string, body []byte) (*http.Response, erro
 }
 
 func checkAll(c cfg) int {
-	cl := &http.Client{Timeout: 10 * time.Second}
+	cl := newClient(10*time.Second, c.Base)
 	fail := 0
 	ok := func(n string, f func() string) {
 		fmt.Printf("  %-2s ", n)
@@ -206,11 +223,11 @@ func checkAll(c cfg) int {
 			return fmt.Sprint("失败：HTTP ", code)
 		}
 		var h struct {
-			Version  string `json:"version"`
-			Upstream string `json:"upstream"`
+			Version string `json:"version"`
+			Role    string `json:"role"`
 		}
 		json.Unmarshal(body, &h)
-		return fmt.Sprint("通  relay ", h.Version, "  上游 ", h.Upstream)
+		return fmt.Sprint("通  relay ", h.Version)
 	})
 
 	model := c.Model
@@ -254,7 +271,7 @@ func checkAll(c cfg) int {
 			"model":    model,
 			"messages": []map[string]string{{"role": "user", "content": "用一句话介绍你自己"}},
 		})
-		resp, err := post(&http.Client{Timeout: 90 * time.Second}, baseURL(c)+"/chat/completions", c.Token, body)
+		resp, err := post(newClient(90*time.Second, c.Base), baseURL(c)+"/chat/completions", c.Token, body)
 		if err != nil {
 			return fmt.Sprint("失败：", err)
 		}
@@ -284,7 +301,7 @@ func checkAll(c cfg) int {
 			"messages": []map[string]string{{"role": "user", "content": "数 1 到 10"}},
 		})
 		t0 := time.Now()
-		resp, err := post(&http.Client{Timeout: 120 * time.Second}, baseURL(c)+"/chat/completions", c.Token, body)
+		resp, err := post(newClient(120*time.Second, c.Base), baseURL(c)+"/chat/completions", c.Token, body)
 		if err != nil {
 			return fmt.Sprint("失败：", err)
 		}
