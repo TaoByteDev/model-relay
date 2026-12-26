@@ -452,6 +452,31 @@ cmd_doctor() {
     fi
 }
 
+cert_fingerprint() {
+    local c=$1
+    [ -f "$c" ] || { echo "（没有证书文件）"; return 1; }
+    openssl x509 -in "$c" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//'
+}
+
+cmd_cert() {
+    local c
+    c=$(get_val TLS_CERT "$ENVFILE")
+    if [ -z "$c" ] || [ ! -f "$c" ]; then
+        c_warn "当前没开 HTTPS（或者证书文件不在）"
+        echo "  开：sudo model-relay tls on"
+        return 1
+    fi
+    c_ok "证书：$c"
+    openssl x509 -in "$c" -noout -subject -dates 2>/dev/null | sed 's/^/  /'
+    echo "  服务端覆盖的地址：$(openssl x509 -in "$c" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr -d ' ')"
+    echo
+    echo "  SHA-256 指纹（念给 Windows 那边对）："
+    cert_fingerprint "$c" | sed 's/^/    /'
+    echo
+    echo "  重开一次 tls on 会换新证书，指纹也会变；那时候 Windows 端"
+    echo "  必须跑一次 modelrelay trust 重新确认，否则会直接拒绝连接。"
+}
+
 cmd_tls() {
     need_root tls
     local dir; dir=$(dirname "$ENVFILE")/tls
@@ -489,9 +514,13 @@ cmd_tls() {
             if [ -n "$(local_health)" ]; then
                 c_ok "已经切成 HTTPS（$(scheme_port | tr ' ' ':')）"
                 echo
-                c_warn "自签证书，客户端第一次连会提示不受信任："
-                echo "  Windows 上的 modelrelay.exe 会自动接受自签证书；"
-                echo "  用 curl 就加 -k；浏览器要先手动信任一次。"
+                c_warn "自签证书：客户端第一次连要核指纹，以后每次都比对，变了就报错"
+                echo "  Windows 上的 modelrelay.exe 会把指纹打出来问你对不对；"
+                echo "  对下面这串，一致才输 y："
+                echo
+                cert_fingerprint "$cert" | sed 's/^/    /'
+                echo
+                echo "  用 curl 就加 --cacert $cert；浏览器要先手动信任一次。"
                 show_urls
             else
                 c_err "重启后探活失败，看：journalctl -u $SVC -n 30"; exit 1
@@ -512,6 +541,7 @@ cmd_tls() {
                 c_ok "HTTPS：开着"
                 echo "  证书 $(get_val TLS_CERT "$ENVFILE")"
                 echo "  私钥 $(get_val TLS_KEY "$ENVFILE")"
+                echo "  指纹 $(cert_fingerprint "$(get_val TLS_CERT "$ENVFILE")")"
             else
                 c_warn "HTTPS：没开（走明文 HTTP，跨公网靠 Tailscale 那层加密）"
                 echo "  开：sudo model-relay tls on"
@@ -553,6 +583,7 @@ model-relay —— 内网模型服务中继
   sudo model-relay tls on    开 HTTPS（自签证书，自动填进配置）
   sudo model-relay tls off   关 HTTPS
   sudo model-relay tls       看 HTTPS 状态
+  sudo model-relay cert      看证书指纹（Windows 端首次信任时对用）
   sudo model-relay version   看各方版本号
   sudo model-relay token add <名字>    新开一个令牌（给某个人）
   sudo model-relay token list          看有哪些令牌（只显示指纹）
@@ -572,6 +603,7 @@ case "${1:-help}" in
     doctor|check) cmd_doctor ;;
     token|tk)  cmd_token "${2:-list}" "${3:-}" "${4:-}" "${5:-0}" ;;
     tls)       cmd_tls "${2:-status}" ;;
+    cert)      cmd_cert ;;
     version|-v|--version) cmd_version ;;
     translate|tr) cmd_translate "${2:-status}" ;;
     logs)   cmd_logs ;;
