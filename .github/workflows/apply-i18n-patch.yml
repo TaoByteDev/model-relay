@@ -1,0 +1,46 @@
+name: apply-i18n-patch
+
+# 一次性工作流：把 i18n 补丁应用到 main，然后自己跑一遍测试。
+# 用完就删（见 commit 说明）。
+on:
+  push:
+    paths:
+      - ".github/workflows/apply-i18n-patch.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: fetch and verify patch
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/0krVwIc4PA" -o /tmp/p.patch
+          echo "f42e5a49504812649470e98498c6c00619188b99776c5651042aadb0cbda94b4  /tmp/p.patch" | sha256sum -c -
+          wc -l /tmp/p.patch
+
+      - name: apply patch
+        run: |
+          set -euo pipefail
+          git config user.name "model-relay"
+          git config user.email "model-relay@users.noreply.github.com"
+          git apply --index --whitespace=nowarn /tmp/p.patch
+          git commit -m "i18n: bilingual UI (MR_LANG=en by default), client tests, v1.3.0"
+          git push
+
+      - name: verify after apply
+        run: |
+          set -euo pipefail
+          python3 -V
+          python3 -m py_compile relay.py translate.py tests/*.py
+          python3 -m unittest discover -s tests -v 2>&1 | tail -20
+          grep -n '^VERSION' relay.py translate.py
+          grep -n 'const version' client/main.go
+          grep -n '^Version' packaging/debian/control
