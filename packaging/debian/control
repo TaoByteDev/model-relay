@@ -1,5 +1,5 @@
 Package: model-relay
-Version: 1.2.0
+Version: 1.2.1
 Architecture: all
 Maintainer: TaoByteDev <https://github.com/TaoByteDev>
 Section: net
@@ -12,6 +12,10 @@ Description: 把内网模型服务转成 OpenAI 兼容接口的轻量中继
  把上游模型服务的 /v1 接口原样转出来，带令牌鉴权、模型白名单、
  并发上限、流式透传和连接重试。
  .
+ 安全默认：没有有效令牌拒绝启动；令牌文件读不出来也拒绝启动；
+ 访问日志默认关；健康检查不暴露上游地址；可选 HTTPS。
+ .
  装完运行 sudo model-relay setup 走一遍配置向导即可；
- 还可以开一个可选的翻译层（8081），把中文翻成英文去问模型再翻回中文。
+ 还可以开一个可选的翻译层（8081），默认用内网模型自己翻，
+ 把中文翻成英文去问模型再翻回中文。
  局域网内 Windows 客户端可自动发现，装了 Tailscale 还能远程用。

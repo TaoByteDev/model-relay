@@ -11,16 +11,25 @@ fi
 
 chown -R root:root /opt/model-relay
 chmod 755 /opt/model-relay
-chmod 644 /opt/model-relay/relay.py
+chmod 644 /opt/model-relay/relay.py /opt/model-relay/translate.py
 chown root:root /etc/model-relay/relay.env
 chmod 600 /etc/model-relay/relay.env
 chmod 755 /usr/bin/model-relay
 
+# 令牌文件：服务要读（root:model-relay 640），先建个空的
+if [ ! -f /etc/model-relay/tokens ]; then
+    : > /etc/model-relay/tokens
+fi
+chown root:model-relay /etc/model-relay/tokens 2>/dev/null || true
+chmod 640 /etc/model-relay/tokens
+
 systemctl daemon-reload >/dev/null 2>&1 || true
 systemctl enable model-relay >/dev/null 2>&1 || true
 
-# 已经配置过（有真令牌）才自动拉起；全新安装先不启动，免得 token 空着就对外开
-if grep -qE '^CLIENT_TOKEN=..+' /etc/model-relay/relay.env 2>/dev/null \
+# 已经配置过（有真令牌）才自动拉起；全新安装先不启动，
+# 而且这一版没令牌会直接拒绝启动，起也是白起。
+if { grep -qE '^CLIENT_TOKEN=..+' /etc/model-relay/relay.env 2>/dev/null \
+     || grep -qE '^[^#].*[0-9a-f]{32,}' /etc/model-relay/tokens 2>/dev/null; } \
    && ! grep -q '^CLIENT_TOKEN=换成' /etc/model-relay/relay.env 2>/dev/null; then
     systemctl restart model-relay >/dev/null 2>&1 || true
 fi
