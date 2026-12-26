@@ -259,7 +259,7 @@ class RelayTlsTest(unittest.TestCase):
     def test_healthz_over_https(self):
         st, _, data = S.request(self.port, "GET", "/healthz", tls=True)
         self.assertEqual(st, 200)
-        self.assertEqual(S.jbody(data)["version"], "1.2.1")
+        self.assertEqual(S.jbody(data)["version"], "1.2.2")
 
     def test_https_requires_token(self):
         st, _, _ = S.request(self.port, "GET", "/v1/models", tls=True)
