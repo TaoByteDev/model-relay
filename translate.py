@@ -15,12 +15,14 @@ translate.py —— 中文进、中文出的翻译代理层（纯标准库）
 设计要点：
   * 只翻「对话内容」，tools / temperature / 其它参数一律原样透传。
   * 流式也翻：按句子切，翻好一句就吐一句，不让用户干等。
-  * 翻译后端可换：google（快、免 key，需要外网）/ upstream（用同一个模型翻，
-    内网也能用）/ auto（先 google，失败了自动退回 upstream）。
-  * 鉴权跟 relay 用同一个 CLIENT_TOKEN。
+  * 翻译后端默认 upstream —— 用内网那个模型自己翻，文本不出公司。
+    google 必须显式打开（TRANS_BACKEND=google），并在 README 里写明
+    "开了就等于把用户文本发给第三方"。
+  * 鉴权跟 relay.py 完全同一套：同一个令牌文件、同一套吊销、同一套限流。
+    令牌在 8080 能过，在 8081 就一定也能过；吊销后两个端口同时失效。
 
 启动：
-    CLIENT_TOKEN=xxx TRANS_BACKEND=auto python3 translate.py
+    TOKENS_FILE=/etc/model-relay/tokens TRANS_BACKEND=upstream python3 translate.py
 """
 
 import http.client
@@ -28,6 +30,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -35,7 +38,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-VERSION = "1.1.0"
+import relay as core          # 同一份令牌表、同一套鉴权、同一套指纹算法
+
+VERSION = "1.2.1"
 
 
 def _env(name, default=""):
@@ -44,21 +49,33 @@ def _env(name, default=""):
 
 
 RELAY_URL = _env("RELAY_URL", "http://127.0.0.1:8080").rstrip("/")
+RELAY_CA = _env("RELAY_CA")          # relay 开了 HTTPS 且用自签证书时，把证书指过来
+RELAY_INSECURE = _env("RELAY_INSECURE", "0") == "1"
+# 兼容老配置：这两个只用于"没有 TOKENS_FILE 时"给 relay 转发用
 CLIENT_TOKEN = _env("CLIENT_TOKEN")
 LISTEN_HOST = _env("TRANS_LISTEN", _env("LISTEN_HOST", "0.0.0.0"))
 LISTEN_PORT = int(_env("TRANS_PORT", "8081"))
-BACKEND = _env("TRANS_BACKEND", "auto").lower()      # auto | google | upstream | none
+# upstream（默认，文本不出内网） | google（显式开，文本会发给第三方） | none
+_backend_raw = _env("TRANS_BACKEND", "upstream").lower()
+BACKEND = {"auto": "upstream"}.get(_backend_raw, _backend_raw)
 MODE = _env("TRANS_MODE", "auto").lower()            # auto | always | off
 TRANS_MODEL = _env("TRANS_MODEL", "")
+TRANS_MAX_BODY = int(_env("TRANS_MAX_BODY_MB", "32")) * 1024 * 1024
 CONNECT_TIMEOUT = float(_env("CONNECT_TIMEOUT", "15"))
 READ_TIMEOUT = float(_env("READ_TIMEOUT", "600"))
 LOG_LEVEL = _env("LOG_LEVEL", "info").lower()
+CORS_ORIGIN = _env("CORS_ORIGIN")
+TLS_CERT = _env("TLS_CERT")
+TLS_KEY = _env("TLS_KEY")
 
 _u = urlsplit(RELAY_URL)
 R_HOST, R_PORT = _u.hostname or "127.0.0.1", _u.port or 80
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
        "te", "trailers", "transfer-encoding", "upgrade"}
+DROP_REQ = HOP | {"host", "content-length", "accept-encoding", "expect",
+                  "x-api-key", "authorization"}
+DROP_RESP = HOP | {"content-length", "transfer-encoding"}
 _log_lock = threading.Lock()
 
 
@@ -92,9 +109,19 @@ def looks_english(s):
 
 
 # ---------------------------------------------------------------- 翻译后端
-def _http_json(url, body=None, headers=None, timeout=20, method=None):
+def _relay_ctx():
+    """relay 开了 HTTPS 时的客户端上下文（自签证书用 RELAY_CA 指过去验）"""
+    ctx = ssl.create_default_context(cafile=RELAY_CA or None)
+    if RELAY_INSECURE:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _http_json(url, body=None, headers=None, timeout=20, method=None, context=None):
     u = urlsplit(url)
-    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout) \
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout,
+                                       context=context) \
         if u.scheme == "https" else \
         http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
     try:
@@ -138,8 +165,12 @@ def trans_google(text, src="zh-CN", dst="en"):
     return out
 
 
-def trans_upstream(text, src="zh", dst="en", model=None):
-    """用同一个模型自己翻：内网出不去也能用，代价是多一次调用"""
+def trans_upstream(text, src="zh", dst="en", model=None, token=""):
+    """用同一个模型自己翻：内网出不去也能用，代价是多一次调用。
+
+    走的是 relay 的 8080，用的是**这个请求自己的令牌** ——
+    所以限流、模型白名单、吊销，全都和用户直接调 8080 时一样。
+    """
     if src == "zh":
         sys_p = ("You are a translation engine. Translate the user's text from Chinese "
                  "to English. Output ONLY the translation, no quotes, no explanation.")
@@ -157,9 +188,10 @@ def trans_upstream(text, src="zh", dst="en", model=None):
         ],
     }).encode()
     headers = {"Content-Type": "application/json",
-               "Authorization": "Bearer " + (CLIENT_TOKEN or "")}
+               "Authorization": "Bearer " + (token or CLIENT_TOKEN or "")}
     st, data = _http_json(RELAY_URL + "/v1/chat/completions", body=body,
-                          headers=headers, timeout=60)
+                          headers=headers, timeout=60,
+                          context=_relay_ctx() if _u.scheme == "https" else None)
     if st != 200:
         raise RuntimeError("upstream %d" % st)
     j = json.loads(data.decode("utf-8", "ignore"))
@@ -169,33 +201,31 @@ def trans_upstream(text, src="zh", dst="en", model=None):
     return out.strip()
 
 
-def translate(text, src, dst, model=None):
+def translate(text, src, dst, model=None, token=""):
     if not text or BACKEND == "none":
         return text
-    for backend in ([BACKEND] if BACKEND != "auto" else ["google", "upstream"]):
-        try:
-            if backend == "google":
-                return trans_google(text, "zh-CN" if src == "zh" else "en",
-                                    "en" if dst == "en" else "zh-CN")
-            if backend == "upstream":
-                return trans_upstream(text, src, dst, model)
-        except Exception as e:
-            log("WARN", "翻译后端 %s 失败: %s" % (backend, e))
-    return text          # 全挂了就原样返回，别把用户请求打死
+    try:
+        if BACKEND == "google":
+            return trans_google(text, "zh-CN" if src == "zh" else "en",
+                                "en" if dst == "en" else "zh-CN")
+        return trans_upstream(text, src, dst, model, token)
+    except Exception as e:
+        log("WARN", "翻译失败（%s），这句原样返回：%s" % (BACKEND, e))
+        return text
 
 
 # ---------------------------------------------------------------- 请求改写
-def trans_text_in(text, model):
+def trans_text_in(text, model, token=""):
     """用户说的话：中文 -> 英文。返回 (译文, 是否真的翻了)"""
     if MODE == "off" or not text:
         return text, False
     if MODE == "auto" and (not has_cjk(text) or looks_english(text)):
         return text, False
-    out = translate(text, "zh", "en", model)
+    out = translate(text, "zh", "en", model, token)
     return out, (out != text)
 
 
-def trans_text_out(text, model, spoke_zh=True):
+def trans_text_out(text, model, spoke_zh=True, token=""):
     """模型说的话：英文 -> 中文。用户说的是英文就别翻，原样回"""
     if MODE == "off" or not text or not spoke_zh:
         return text
@@ -203,21 +233,21 @@ def trans_text_out(text, model, spoke_zh=True):
         return text        # 模型本来就说中文，不用翻
     if MODE == "auto" and not looks_english(text):
         return text
-    return translate(text, "en", "zh", model)
+    return translate(text, "en", "zh", model, token)
 
 
-def rewrite_messages(payload, model):
+def rewrite_messages(payload, model, token=""):
     """把用户消息翻成英文；返回这一轮里用户是否说了中文"""
     spoke_zh = False
     for m in payload.get("messages") or []:
         c = m.get("content")
         if isinstance(c, str):
-            m["content"], did = trans_text_in(c, model)
+            m["content"], did = trans_text_in(c, model, token)
             spoke_zh = spoke_zh or did
         elif isinstance(c, list):
             for part in c:
                 if isinstance(part, dict) and part.get("type") == "text":
-                    part["text"], did = trans_text_in(part.get("text", ""), model)
+                    part["text"], did = trans_text_in(part.get("text", ""), model, token)
                     spoke_zh = spoke_zh or did
     if MODE == "always":
         spoke_zh = True
@@ -282,10 +312,22 @@ class Trans(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # 与 relay 同一策略：默认不发跨域头，要开就显式写来源
+        if not CORS_ORIGIN:
+            return
+        if CORS_ORIGIN.strip() == "*":
+            self.send_header("Access-Control-Allow-Origin", "*")
+        else:
+            origin = (self.headers.get("Origin") or "").strip()
+            allow = [o.strip() for o in CORS_ORIGIN.split(",") if o.strip()]
+            if not origin or origin not in allow:
+                return
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Headers",
                          "Authorization, Content-Type, x-api-key")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "600")
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -296,14 +338,15 @@ class Trans(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urlsplit(self.path).path
         if p == "/healthz":
-            return self._json(200, {"ok": True, "version": VERSION, "role": "translate",
-                                    "mode": MODE, "backend": BACKEND, "relay": RELAY_URL})
+            # 不说上游在哪、不说 relay 在哪，只说自己活着
+            return self._json(200, {"ok": True, "version": VERSION,
+                                    "role": "translate", "auth": "required"})
         self._proxy("GET")
 
     def do_POST(self):
         self._proxy("POST")
 
-    # ---- 鉴权 ----
+    # ---- 鉴权：和 relay.py 用同一份令牌表（含热加载吊销）----
     def _tok(self):
         h = self.headers.get("Authorization", "")
         if h.lower().startswith("bearer "):
@@ -311,29 +354,93 @@ class Trans(BaseHTTPRequestHandler):
         return (self.headers.get("x-api-key") or "").strip()
 
     def _ok_auth(self):
-        if not CLIENT_TOKEN:
-            return True
-        import hmac
-        return hmac.compare_digest(self._tok(), CLIENT_TOKEN)
+        ident, tok_fp, raw = core.STORE.lookup(self._tok())
+        if ident is None:
+            self.ident, self.tok_fp, self.tok_raw = None, "-", ""
+            return False
+        self.ident, self.tok_fp, self.tok_raw = ident, tok_fp, raw
+        return True
+
+    # ---- 请求体：看不懂的传输方式明确拒绝 ----
+    def _read_body(self):
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        cl = self.headers.get("Content-Length")
+        if te and te != "identity":
+            self.close_connection = True
+            self._json(411, {"error": {
+                "message": "不支持 %s 请求体，请带 Content-Length 发送" % te,
+                "type": "length_required"}})
+            return None
+        if cl is None:
+            return b""
+        try:
+            n = int(cl)
+        except ValueError:
+            self.close_connection = True
+            self._json(400, {"error": {"message": "Content-Length 不是数字"}})
+            return None
+        if n < 0:
+            self.close_connection = True
+            self._json(400, {"error": {"message": "Content-Length 不能为负"}})
+            return None
+        if n > TRANS_MAX_BODY:
+            self.close_connection = True
+            self._json(413, {"error": {
+                "message": "请求体超过 %d MB" % (TRANS_MAX_BODY // 1048576),
+                "type": "too_large"}})
+            return None
+        buf = bytearray()
+        while len(buf) < n:
+            try:
+                piece = self.rfile.read(min(65536, n - len(buf)))
+            except (ConnectionError, socket.timeout, OSError):
+                self.close_connection = True
+                return None
+            if not piece:
+                break
+            buf += piece
+        if len(buf) != n:
+            self.close_connection = True
+            self._json(400, {"error": {"message": "请求体比 Content-Length 短"}})
+            return None
+        return bytes(buf)
 
     # ---- 转发 ----
     def _conn(self):
-        c = http.client.HTTPConnection(R_HOST, R_PORT, timeout=CONNECT_TIMEOUT)
+        if _u.scheme == "https":
+            ctx = ssl.create_default_context(cafile=RELAY_CA or None)
+            if RELAY_INSECURE:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            c = http.client.HTTPSConnection(R_HOST, R_PORT, timeout=CONNECT_TIMEOUT,
+                                            context=ctx)
+        else:
+            c = http.client.HTTPConnection(R_HOST, R_PORT, timeout=CONNECT_TIMEOUT)
         c.connect()
         c.sock.settimeout(READ_TIMEOUT)
         return c
 
     def _proxy(self, method):
         t0 = time.time()
-        path = urlsplit(self.path).path
+        split = urlsplit(self.path)
+        path, query = split.path, split.query
         if not self._ok_auth():
-            log("WARN", "401 %s" % path)
+            if core.ACCESS_LOG:
+                log("WARN", "401 %s" % path)
             return self._json(401, {"error": {"message": "token 不对", "type": "auth_error"}})
+
+        # 限流跟 8080 同一套：同一令牌在哪个端口用都算在一起
+        if self.ident and not core.STORE.rate_ok(self.tok_raw, self.ident.get("rpm") or 0):
+            return self._json(429, {"error": {
+                "message": "这个令牌每分钟次数用完了", "type": "rate_limited"}})
+
         if not (path == "/v1" or path.startswith("/v1/")):
             return self._json(404, {"error": {"message": "只转发 /v1/*"}})
 
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n) if n else b""
+        raw = self._read_body()
+        if raw is None:
+            return
+
         payload = None
         spoke_zh = False
         if raw:
@@ -342,13 +449,13 @@ class Trans(BaseHTTPRequestHandler):
             except Exception:
                 payload = None
 
-        target = path
+        target = path + ("?" + query if query else "")
         if payload is not None and isinstance(payload, dict):
             model = payload.get("model") or ""
             if "/chat/completions" in path and MODE != "off":
-                payload, spoke_zh = rewrite_messages(payload, model)
+                payload, spoke_zh = rewrite_messages(payload, model, self.tok_raw)
                 if payload.get("stream"):
-                    return self._stream_chat(payload, model, t0, spoke_zh)
+                    return self._stream_chat(payload, model, t0, spoke_zh, target)
             raw = json.dumps(payload, ensure_ascii=False).encode()
 
         return self._plain(method, target, raw, t0, payload, spoke_zh)
@@ -356,14 +463,15 @@ class Trans(BaseHTTPRequestHandler):
     def _headers(self):
         h = {}
         for k, v in self.headers.items():
-            if k.lower() in HOP or k.lower() in ("host", "content-length",
-                                                 "authorization", "x-api-key",
-                                                 "accept-encoding"):
+            if k.lower() in DROP_REQ:
                 continue
             h[k] = v
         h["Accept-Encoding"] = "identity"
-        if CLIENT_TOKEN:
-            h["Authorization"] = "Bearer " + CLIENT_TOKEN
+        # 用请求方自己的令牌往下走：谁用谁的身份，白名单和限流都对得上
+        tok = self.tok_raw or CLIENT_TOKEN
+        if tok:
+            h["Authorization"] = "Bearer " + tok
+        self._hop = h
         return h
 
     def _plain(self, method, target, raw, t0, payload, spoke_zh=False):
@@ -377,29 +485,37 @@ class Trans(BaseHTTPRequestHandler):
             r = conn.getresponse()
             data = r.read()
             st = r.status
-            ctype = r.getheader("Content-Type", "application/json")
+            model = (payload or {}).get("model") or ""
 
             # 非流式：把回包里的 content 翻回中文
             if payload is not None and st == 200 and "/chat/completions" in target:
                 try:
                     j = json.loads(data.decode("utf-8", "ignore"))
-                    model = (payload or {}).get("model") or ""
                     for ch in j.get("choices") or []:
                         msg = ch.get("message") or {}
                         if isinstance(msg.get("content"), str):
-                            msg["content"] = trans_text_out(msg["content"], model, spoke_zh)
+                            msg["content"] = trans_text_out(msg["content"], model,
+                                                            spoke_zh, self.tok_raw)
                     data = json.dumps(j, ensure_ascii=False).encode()
                 except Exception as e:
                     log("WARN", "回包改写失败: %s" % e)
 
             self.send_response(st)
-            self.send_header("Content-Type", ctype)
+            seen = set()
+            for k, v in r.getheaders():
+                lk = k.lower()
+                if lk in DROP_RESP or lk in seen:
+                    continue
+                seen.add(lk)
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Relay-Version", VERSION)
             self._cors()
             self.end_headers()
             self.wfile.write(data)
             log("INFO", "%s %s status=%d %dB %dms(trans)" %
-                (method, target, st, len(data), int((time.time() - t0) * 1000)))
+                (method, target.split("?")[0], st, len(data),
+                 int((time.time() - t0) * 1000)))
         except Exception as e:
             log("ERROR", "转发失败: %s" % e)
             self._json(502, {"error": {"message": "连不上 relay：%s" % e}})
@@ -411,26 +527,36 @@ class Trans(BaseHTTPRequestHandler):
                     pass
 
     # ---- 流式：按句翻译边吐 ----
-    def _stream_chat(self, payload, model, t0, spoke_zh=True):
+    def _stream_chat(self, payload, model, t0, spoke_zh=True, target="/v1/chat/completions"):
         conn = None
         try:
             conn = self._conn()
             raw = json.dumps(payload, ensure_ascii=False).encode()
             h = self._headers()
             h["Content-Length"] = str(len(raw))
-            conn.request("POST", "/v1/chat/completions", body=raw, headers=h)
+            conn.request("POST", target, body=raw, headers=h)
             r = conn.getresponse()
             if r.status != 200:
                 body = r.read()
-                return self._json(r.status, json.loads(body.decode("utf-8", "ignore")))
+                try:
+                    obj = json.loads(body.decode("utf-8", "ignore"))
+                except Exception:
+                    obj = {"error": {"message": "relay 返回 %d" % r.status}}
+                return self._json(r.status, obj)
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Relay-Version", VERSION)
             self._cors()
             self.end_headers()
+
+            def raw_ev(ev):
+                b = ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode()
+                self.wfile.write(("%x\r\n" % len(b)).encode() + b + b"\r\n")
+                self.wfile.flush()
 
             def emit(text, first=False):
                 ev = {"id": "chatcmpl-trans", "object": "chat.completion.chunk",
@@ -439,13 +565,12 @@ class Trans(BaseHTTPRequestHandler):
                                    "delta": ({"role": "assistant", "content": text}
                                              if first else {"content": text}),
                                    "finish_reason": None}]}
-                b = ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode()
-                self.wfile.write(("%x\r\n" % len(b)).encode() + b + b"\r\n")
-                self.wfile.flush()
+                raw_ev(ev)
 
             buf = SentenceBuffer()
             emitted = False
             pending = b""
+            tail = None          # 上游最后那个带 finish_reason/usage 的块，翻译完再补发
             while True:
                 chunk = r.read1(8192)
                 if not chunk:
@@ -463,29 +588,41 @@ class Trans(BaseHTTPRequestHandler):
                         ev = json.loads(data.decode("utf-8", "ignore"))
                     except Exception:
                         continue
-                    delta = (ev.get("choices") or [{}])[0].get("delta") or {}
+                    choice = (ev.get("choices") or [{}])[0]
+                    delta = choice.get("delta") or {}
                     piece = delta.get("content") or ""
                     # 工具调用之类不翻，原样透传
                     if delta.get("tool_calls") or delta.get("role") == "tool":
-                        b = ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode()
-                        self.wfile.write(("%x\r\n" % len(b)).encode() + b + b"\r\n")
+                        raw_ev(ev)
                         continue
+                    if choice.get("finish_reason") or ev.get("usage"):
+                        tail = ev
                     if not piece:
                         continue
                     for sent in buf.feed(piece):
-                        zh = trans_text_out(sent, model, spoke_zh)
+                        zh = trans_text_out(sent, model, spoke_zh, self.tok_raw)
                         emit(zh, first=not emitted)
                         emitted = True
             for sent in buf.flush():
-                zh = trans_text_out(sent, model, spoke_zh)
+                zh = trans_text_out(sent, model, spoke_zh, self.tok_raw)
                 emit(zh, first=not emitted)
                 emitted = True
+            # 上游的结束块（finish_reason / usage）不能丢，客户端靠它判断收尾和算 token
+            if tail is not None:
+                tail = dict(tail)
+                if not emitted:
+                    tail["choices"] = [{"index": 0,
+                                        "delta": {"role": "assistant", "content": ""},
+                                        "finish_reason": (tail.get("choices") or [{}])[0]
+                                                         .get("finish_reason")}]
+                raw_ev(tail)
             done = b"data: [DONE]\n\n"
             self.wfile.write(("%x\r\n" % len(done)).encode() + done + b"\r\n")
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
-            log("INFO", "POST /v1/chat/completions stream model=%s %dms(trans)"
-                % (model, int((time.time() - t0) * 1000)))
+            log("INFO", "POST %s stream model=%s %dms(trans)"
+                % (target.split("?")[0], model or "-",
+                   int((time.time() - t0) * 1000)))
         except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
             self.close_connection = True
         except Exception as e:
@@ -500,12 +637,23 @@ class Trans(BaseHTTPRequestHandler):
 
 
 def main():
-    if not CLIENT_TOKEN:
-        log("WARN", "没有 CLIENT_TOKEN，等于不鉴权")
+    # 没有有效令牌就不许启动，跟 relay.py 一个标准
+    try:
+        core.STORE.require()
+    except core.TokenConfigError as e:
+        log("ERROR", "拒绝启动：%s" % e)
+        print("model-relay-translate 拒绝启动：%s" % e, file=sys.stderr, flush=True)
+        raise SystemExit(2)
+
+    if BACKEND not in ("upstream", "google", "none"):
+        log("WARN", "TRANS_BACKEND=%s 不认识，按 upstream 走" % BACKEND)
+    if BACKEND == "google":
+        log("WARN", "已显式开启 Google 翻译：用户的文本会发给 translate.googleapis.com（第三方）")
+
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Trans)
     srv.daemon_threads = True
-    log("INFO", "translate %s 监听 %s:%d -> %s  mode=%s backend=%s"
-        % (VERSION, LISTEN_HOST, LISTEN_PORT, RELAY_URL, MODE, BACKEND))
+    log("INFO", "translate %s 监听 %s:%d  mode=%s backend=%s"
+        % (VERSION, LISTEN_HOST, LISTEN_PORT, MODE, BACKEND))
     try:
         srv.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
