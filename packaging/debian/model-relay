@@ -3,6 +3,7 @@
 set -uo pipefail
 
 ENVFILE=/etc/model-relay/relay.env
+TOKENS=/etc/model-relay/tokens
 SVC=model-relay
 PORT=8080
 
@@ -28,6 +29,18 @@ lan_ip() {
 ts_ip() {
     ip -4 -o addr show tailscale0 2>/dev/null \
         | awk '{print $4}' | cut -d/ -f1 | head -1
+}
+
+token_list_brief() {
+    [ -s "$TOKENS" ] || { c_warn "  还没有任何令牌，先 sudo model-relay token add 你的名字"; return; }
+    local n t m r
+    while read -r n t m r; do
+        [ -z "$n" ] && continue
+        case "$n" in \#*) continue ;; esac
+        [ "$m" = "-" ] && m=""
+        printf '  %-10s 指纹 %s   模型 %s   每分钟 %s\n' "$n" \
+            "$(printf '%s' "$t" | sha256sum | cut -c1-6)" "${m:-全部}" "${r:-不限}"
+    done < "$TOKENS"
 }
 
 show_urls() {
@@ -60,8 +73,11 @@ show_urls() {
         echo "  （你说中文，它翻成英文去问模型，再把回答翻回中文；你说英文则原样透传）"
     fi
     echo
-    c_ok "配对令牌："
-    echo "  $token"
+    c_ok "令牌（一人一个，互相看不到对方）："
+    token_list_brief
+    echo
+    echo "  谁要用就给他单开一个：sudo model-relay token add 名字"
+    echo "  令牌本身只显示一次，丢了用 sudo model-relay token show 名字 再看"
     echo
     echo "Windows 上双击 modelrelay.exe，会自动扫到这台机器，把令牌贴进去就行。"
     echo
@@ -91,14 +107,17 @@ cmd_setup() {
         token=$(openssl rand -hex 24 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-48)
     fi
 
-    local port
+    local port tport
     port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-$PORT}
+    tport=$(get_val TRANS_PORT "$ENVFILE"); tport=${tport:-8081}
 
     umask 077
     cat > "$ENVFILE" <<EOF
 # model-relay 配置 —— 这个文件里有真 key，权限必须是 600
 UPSTREAM_BASE=$up
 UPSTREAM_KEY=$key
+# 令牌分舱：一个令牌一份身份，互不可见
+TOKENS_FILE=/etc/model-relay/tokens
 CLIENT_TOKEN=$token
 LISTEN_HOST=0.0.0.0
 LISTEN_PORT=$port
@@ -109,10 +128,26 @@ MAX_BODY_MB=32
 CONNECT_TIMEOUT=15
 READ_TIMEOUT=600
 RETRIES=2
+# 访问日志默认关，不记谁在什么时候问了几次
+ACCESS_LOG=off
+LOG_TOKEN_NAME=0
 LOG_LEVEL=info
+TRANS_LISTEN=0.0.0.0
+TRANS_PORT=${tport:-8081}
+TRANS_MODE=auto
+TRANS_BACKEND=auto
+TRANS_MODEL=
 EOF
     chmod 600 "$ENVFILE"
     chown root:root "$ENVFILE" 2>/dev/null || true
+
+    # 令牌分舱：这次生成的令牌单独记一条，以后谁要再加 sudo model-relay token add 名字
+    if ! awk -v t="$token" '$2==t{f=1} END{exit !f}' "$TOKENS" 2>/dev/null; then
+        mkdir -p "$(dirname "$TOKENS")"
+        printf '%s %s %s %s\n' "${RELAY_OWNER:-owner}" "$token" "-" "0" >> "$TOKENS"
+        chown root:model-relay "$TOKENS" 2>/dev/null || true
+        chmod 640 "$TOKENS"
+    fi
 
     systemctl enable "$SVC" >/dev/null 2>&1
     systemctl restart "$SVC"
@@ -153,7 +188,55 @@ EOF
 }
 
 cmd_url()    { need_root url;    show_urls; }
-cmd_token()  { need_root token;  get_val CLIENT_TOKEN "$ENVFILE"; echo; }
+cmd_token() {
+    need_root token
+    local act="${1:-list}"
+    case "$act" in
+        add)
+            local name="${2:-}" models="${3:-}" rpm="${4:-0}" tok
+            if [ -z "$name" ]; then
+                read -r -p "给这个令牌起个名字（谁用）: " name
+            fi
+            [ -z "$name" ] && { c_err "名字不能空"; exit 1; }
+            if awk -v n="$name" '$1==n{f=1} END{exit !f}' "$TOKENS" 2>/dev/null; then
+                c_err "这个名字已经有了"; exit 1
+            fi
+            tok=$(openssl rand -hex 24 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-48)
+            mkdir -p "$(dirname "$TOKENS")"
+            umask 077
+            printf '%s %s %s %s\n' "$name" "$tok" "${models:--}" "$rpm" >> "$TOKENS"
+            chown root:model-relay "$TOKENS" 2>/dev/null || true
+            chmod 640 "$TOKENS"
+            systemctl restart model-relay >/dev/null 2>&1 || true
+            systemctl try-restart model-relay-translate >/dev/null 2>&1 || true
+            sleep 1
+            echo
+            c_ok "给「$name」的令牌（只显示这一次，现在抄走）："
+            echo "  $tok"
+            echo
+            echo "  模型白名单：${models:-全部}    每分钟：${rpm}"
+            ;;
+        show)
+            local name="${2:-}"
+            [ -z "$name" ] && { c_err "要写名字：sudo model-relay token show 名字"; exit 1; }
+            awk -v n="$name" '$1==n{print $2}' "$TOKENS" | head -1
+            ;;
+        rm|del)
+            local name="${2:-}"
+            [ -z "$name" ] && { c_err "要写名字：sudo model-relay token rm 名字"; exit 1; }
+            awk -v n="$name" '$1!=n' "$TOKENS" > "$TOKENS.tmp" && mv "$TOKENS.tmp" "$TOKENS"
+            chmod 640 "$TOKENS"
+            systemctl restart model-relay >/dev/null 2>&1 || true
+            c_ok "「$name」已吊销，他的令牌立刻失效"
+            ;;
+        list|"")
+            token_list_brief
+            ;;
+        *)
+            token_list_brief
+            ;;
+    esac
+}
 
 cmd_status() {
     systemctl status "$SVC" --no-pager -l 2>/dev/null | head -20
@@ -260,6 +343,60 @@ else:
 PYEOF
 }
 
+cmd_doctor() {
+    local port up key lan ts bad=0
+    port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-8080}
+    up=$(get_val UPSTREAM_BASE "$ENVFILE");  key=$(get_val UPSTREAM_KEY "$ENVFILE")
+    lan=$(lan_ip); ts=$(ts_ip)
+
+    echo "=== 连通性自查 1/5 → 5/5 ==="
+    echo
+
+    if systemctl is-active --quiet "$SVC"; then
+        c_ok "1/5 中继进程在跑"
+    else
+        c_err "1/5 中继没跑 —— journalctl -u $SVC -n 50"; bad=$((bad+1))
+    fi
+
+    if curl -fsS -m 5 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+        c_ok "2/5 本机能访问中继端口 $port"
+    else
+        c_err "2/5 本机都打不通 $port —— 服务没真的起来"; bad=$((bad+1))
+    fi
+
+    if [ -z "$up" ]; then
+        c_err "3/5 上游地址还没配 —— sudo model-relay setup"; bad=$((bad+1))
+    elif [ -n "$key" ] && curl -fsS -m 8 -o /dev/null -H "Authorization: Bearer $key" "${up%/}/models" 2>/dev/null; then
+        c_ok "3/5 上游模型服务通（$up）"
+    elif [ -z "$key" ] && curl -fsS -m 8 -o /dev/null "${up%/}/models" 2>/dev/null; then
+        c_ok "3/5 上游模型服务通（无 key）"
+    else
+        c_err "3/5 上游不通：$up —— 这台机器自己够不着模型，先解决这个"; bad=$((bad+1))
+    fi
+
+    if curl -fsS -m 6 -o /dev/null https://tailscale.com 2>/dev/null; then
+        c_ok "4/5 这台机器能出外网 → 远程模式可行"
+    else
+        c_warn "4/5 出不了外网 → 只能在同一局域网用，远程没戏（不是代码问题）"
+    fi
+
+    echo "5/5 别人该访问哪个地址："
+    [ -n "$lan" ] && echo "    局域网    http://$lan:$port/v1"
+    [ -n "$ts" ]  && echo "    远程      http://$ts:$port/v1"
+    [ -z "$ts" ]  && echo "    远程      没装 Tailscale（想远程就 sudo apt install tailscale 或跑官方脚本）"
+    echo
+    echo "  在 Windows 那边要验证，就跑："
+    [ -n "$lan" ] && echo "    curl http://$lan:$port/healthz"
+    echo
+
+    if [ "$bad" -eq 0 ]; then
+        c_ok "结论：本机这一侧全通。剩下一半在 Windows 那台，双击 modelrelay.exe 跑四项自检。"
+    else
+        c_err "结论：有 $bad 项没过，按上面的红字逐条处理。"
+        exit 1
+    fi
+}
+
 cmd_logs()  { need_root logs; journalctl -u "$SVC" -f; }
 
 cmd_off() {
@@ -274,13 +411,18 @@ model-relay —— 内网模型服务中继
 
   sudo model-relay setup     配置向导（装完第一件事）
   sudo model-relay url       看接入地址和配对令牌
-  sudo model-relay token     只看令牌
+  sudo model-relay token     看有哪些令牌
   sudo model-relay test      本机三项测试
   sudo model-relay status    服务状态 + 健康检查
   sudo model-relay probe     探一下上游模型支不支持工具调用（接 Claude Code 用）
   sudo model-relay translate on     开翻译层（中文进中文出，端口 8081）
   sudo model-relay translate off    关翻译层
   sudo model-relay translate        看翻译层状态
+  sudo model-relay doctor    连通性自查（红了就是那条路不通）
+  sudo model-relay token add <名字>    新开一个令牌（给某个人）
+  sudo model-relay token list          看有哪些令牌（只显示指纹）
+  sudo model-relay token show <名字>   把某个令牌完整打出来
+  sudo model-relay token rm <名字>     吊销某个令牌
   sudo model-relay logs      实时看日志
   sudo model-relay off       停用
 EOF
@@ -289,10 +431,11 @@ EOF
 case "${1:-help}" in
     setup)  cmd_setup ;;
     url)    cmd_url ;;
-    token)  cmd_token ;;
     status) cmd_status ;;
     test)   cmd_test ;;
     probe)  cmd_probe ;;
+    doctor|check) cmd_doctor ;;
+    token|tk)  cmd_token "${2:-list}" "${3:-}" "${4:-}" "${5:-0}" ;;
     translate|tr) cmd_translate "${2:-status}" ;;
     logs)   cmd_logs ;;
     off)    cmd_off ;;
