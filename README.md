@@ -20,13 +20,13 @@
 
 | 文件 | 装在哪 |
 | --- | --- |
-| `model-relay_1.2.1_all.deb` | 公司那台 Ubuntu |
+| `model-relay_1.2.2_all.deb` | 公司那台 Ubuntu |
 | `modelrelay.exe` | 你的 Windows |
 
 ## Ubuntu：两步
 
 ```bash
-sudo dpkg -i model-relay_1.2.1_all.deb
+sudo dpkg -i model-relay_1.2.2_all.deb
 sudo model-relay setup
 ```
 
@@ -66,6 +66,7 @@ sudo model-relay off        # 停用
 1. **自动扫局域网**（约 2 秒），扫到就把地址列出来，选一个
 2. 扫不到就填远程地址（Tailscale 的主机名，比如 `uncle-pc`，或 `100.88.12.34`）
 3. 粘令牌
+   （如果中继开了 HTTPS，这一步会先把证书指纹打出来让你对一眼，`y` 才继续）
 4. 自动跑四项自检（健康检查 / 模型列表 / 普通对话 / 流式对话）
 5. 全绿就把配置存下来，同时写进系统环境变量，并打出这两行：
 
@@ -81,7 +82,9 @@ API Key  : 7ccd271e9ee3b3845ee1ecb3979ece7c3461cc550642b85d
 ```powershell
 modelrelay.exe check        # 再自检一次
 modelrelay.exe show         # 看当前配置
+modelrelay.exe trust        # HTTPS 换了证书：重新确认一次指纹
 modelrelay.exe init -base 192.168.1.23:8080 -token xxx
+modelrelay.exe init -base https://uncle-pc:8080 -token xxx -ca my-ca.pem  # 有真证书就这条
 ```
 
 ## 两种接入方式
@@ -109,7 +112,8 @@ sudo model-relay translate         # 看状态 + 地址
 
 - 你说**中文** → 先翻成英文问模型 → 模型回英文 → 再翻回中文给你
 - 你说**英文** → 原样透传，不折腾
-- `tools`、`temperature`、`stream` 照原样传，只动对话里的文字
+- `tools`、`temperature`、`stream` 照原样传，**只动本轮 user 那条消息的文字**
+- system / developer / 历史 assistant / tool 消息一律不动（不改人设、不改工具结果）
 - 流式不等最后：按句切断，翻一句吐一句
 
 翻译后端在 `/etc/model-relay/relay.env` 里换：
@@ -125,8 +129,8 @@ sudo model-relay translate         # 看状态 + 地址
 > 默认的 `upstream` 只在你这套内网链路里转，不往外发。
 > 老配置里写 `auto` 的，1.2.1 起按 `upstream` 处理 —— 也就是说升级不会偷偷开始往谷歌发请求。
 
-两个端口**共用同一套令牌**：8080 能过的令牌 8081 也能过，每分钟额度是合在一起算的，
-`token rm` 吊销一次两个端口同时失效（2 秒内生效，不用重启）。
+两个端口**共用同一套令牌**：8080 能过的令牌 8081 也能过，
+每分钟额度是同一本账（计在 8080），`token rm` 吊销一次两个端口同时失效（2 秒内生效，不用重启）。
 
 ## 接 Claude Code（前置检查先做）
 
@@ -161,7 +165,22 @@ sudo model-relay token rm 搭档                        # 立刻吊销，下一�
 - 吊销**不用重启**：令牌文件变了 2 秒内生效（`TOKENS_RELOAD_SEC`），正在跑的请求不受影响
 - 服务端不存任何对话内容，进程重启什么都不剩
 
-## 安全（1.2.1 整改后的默认值）
+## 限流怎么算（RPM 语义）
+
+一句话：**RPM = 每个令牌每分钟能发起的「外部请求」次数，两个端口共用同一本账。**
+
+| 你做的事 | 记几次 |
+| --- | --- |
+| 直接问 8080 | 1 次 |
+| 问 8081（中文进） | 1 次（翻译层为翻译额外调的那几次不算） |
+| 同一个令牌先问 8080 再问 8081 | 各记 1 次，合计 2 次 |
+| 翻译层内部调 8080 | 0 次 |
+
+内部调用靠 `/run/model-relay/internal.key` 认（0600，开机自动重建，已有则沿用）。
+这个文件只有服务用户和 root 能读，客户端塞 `X-Relay-Internal` 头伪造不了——
+伪造的头会被丢掉，额度照扣（有测试盯着）。
+
+## 安全（1.2.2 整改后的默认值）
 
 **认证**
 
@@ -169,6 +188,10 @@ sudo model-relay token rm 搭档                        # 立刻吊销，下一�
 - **令牌文件读不出来 → 同样拒绝启动**。运行期读失败就继续用上一次的表并记 ERROR，绝不降级成不鉴权
 - 没令牌的请求一律 401；令牌 48 位十六进制随机生成，比对用 `hmac.compare_digest`
 - 8080 和 8081 共用同一份令牌表、同一套限流、同一套吊销
+- 额度只有一本账，记在 8080 那边：翻译层为了翻译额外调的那几次不扣用户额度；
+  翻译层替用户发出的那一次由它标记、由 8080 记 1 次。两个端口不会各算各的
+- Windows 客户端不再无条件跳过证书校验：默认走系统根证书，`-ca` 走完整校验，
+  自签用指纹固定（首次要你确认，变了就报错）
 
 **隐私**
 
@@ -197,12 +220,26 @@ sudo model-relay tls off     # 关掉，回明文
 
 开了以后地址变成 `https://192.168.x.x:8080/v1`：
 
-- Windows 上的 `modelrelay.exe` 会自动接受自签证书，不用手动导
-- `curl` 要加 `-k`；浏览器第一次会提示不受信任，手动信任一次即可
+- Windows 上的 `modelrelay.exe` **不再自动接受任何证书**：第一次连会把证书指纹打给你，
+  你在 Ubuntu 上跑 `sudo model-relay cert` 对一眼，一致才输 `y`；之后每次连接都比对这把指纹，
+  指纹一变（比如重跑了 `tls on`）就直接报错，不会静默连上去
+- 换了证书以后，在 Windows 上跑一次 `modelrelay trust` 重新确认
+- 有条件用真证书（有域名、有 CA）就不用指纹：`modelrelay init -base https://... -ca 你的CA.pem`，
+  这条路是按完整证书链 + 主机名校验的，比指纹更严
+- `curl` 用 `--cacert <证书>`；浏览器第一次会提示不受信任，手动信任一次即可
 - 只想内网用、或者已经走 Tailscale（它自己就是加密的），可以不开
 
-自签证书的边界要说清楚：它防的是"同一局域网里有人抓包看内容"，防不了"有人冒充这台机器"。
-要防冒充就得上真证书（域名 + Let's Encrypt），那需要公网域名，公司内网一般没有。
+自签证书 + 指纹固定的边界：它防"同一局域网里有人抓包看内容"，也防"有人拿另一张证书冒充这台机器"
+（指纹对不上直接断）。但它不是 CA 体系——第一次确认那一眼还是得你亲自对一下。
+
+### 证书指纹怎么看
+
+```bash
+sudo model-relay cert        # 打指纹（SHA-256）+ 证书覆盖的地址 + 有效期
+sudo model-relay tls         # 状态里也带指纹
+```
+
+Windows 端：向导或 `modelrelay trust` 会打同一串，两边对上才继续。
 
 ## 排查
 
@@ -220,7 +257,7 @@ sudo model-relay tls off     # 关掉，回明文
 ## 从源码构建
 
 ```bash
-./build.sh          # 出了 dist/modelrelay.exe 和 dist/model-relay_1.2.1_all.deb
+./build.sh          # 出了 dist/modelrelay.exe 和 dist/model-relay_1.2.2_all.deb
 ```
 
 需要 Go 1.23+ 和 `dpkg-deb`。提交信息里带 `[release]` 推到 main，GitHub Actions 会自动把这两个文件发到 Releases。
@@ -239,7 +276,7 @@ python3 relay.py
 
 ## 自动化测试
 
-33 项行为测试，纯标准库，不装任何东西：
+49 项行为测试，纯标准库，不装任何东西：
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -249,6 +286,11 @@ python3 -m unittest discover -s tests -v
 每令牌限流互不影响 / 令牌隔离（whoami 只看自己）/ 吊销 2 秒内生效（两个端口同时）/
 查询串透传 / chunked 明确 411 / 坏 Content-Length 400 / 流式逐块 + `finish_reason` + `usage` /
 跨域默认关 / 日志不含 prompt、令牌、上游 key / HTTPS 握手 / HTTPS 下翻译层带证书验着连。
+
+1.2.2 新增（16 项）：中文 system / developer / 历史 assistant / tool 消息**不被改写**，
+当前 user 仍正常翻译，英文提问不被历史中文误判，多轮只动 user，图片和 tool_calls 原样保留；
+内部凭据文件自动生成且 0600，伪造 `X-Relay-Internal` 照样扣额度，真内部调用不扣，
+走 8081 一次请求只记 1 次，8080 用掉的额度算进 8081（同一本账）。
 
 手动玩一下也行：
 
