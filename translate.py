@@ -40,7 +40,7 @@ from urllib.parse import urlsplit
 
 import relay as core          # 同一份令牌表、同一套鉴权、同一套指纹算法
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 
 def _env(name, default=""):
@@ -65,6 +65,9 @@ CONNECT_TIMEOUT = float(_env("CONNECT_TIMEOUT", "15"))
 READ_TIMEOUT = float(_env("READ_TIMEOUT", "600"))
 LOG_LEVEL = _env("LOG_LEVEL", "info").lower()
 CORS_ORIGIN = _env("CORS_ORIGIN")
+# 往 relay 转发时带的"内部调用"标记：让 relay 知道这次不算新的外部请求，
+# 不然一次翻译会被扣三四次额度。文件由 relay 启动时生成，本机服务用户可读。
+INTERNAL_KEY_FILE = _env("INTERNAL_KEY_FILE", "/run/model-relay/internal.key")
 TLS_CERT = _env("TLS_CERT")
 TLS_KEY = _env("TLS_KEY")
 
@@ -74,7 +77,8 @@ R_HOST, R_PORT = _u.hostname or "127.0.0.1", _u.port or 80
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
        "te", "trailers", "transfer-encoding", "upgrade"}
 DROP_REQ = HOP | {"host", "content-length", "accept-encoding", "expect",
-                  "x-api-key", "authorization"}
+                  "x-api-key", "authorization", "x-relay-internal",
+                  "x-relay-quota"}
 DROP_RESP = HOP | {"content-length", "transfer-encoding"}
 _log_lock = threading.Lock()
 
@@ -86,6 +90,22 @@ def log(level, msg):
         return
     with _log_lock:
         print("%s %-5s %s" % (time.strftime("%H:%M:%S"), level, msg), flush=True)
+
+
+_ikey = {"v": "", "ts": 0.0}
+
+
+def internal_key():
+    """读 relay 生成的内部标记；读不到就空着（退化成计一次额度，不影响功能）。"""
+    now = time.time()
+    if now - _ikey["ts"] > 5:
+        _ikey["ts"] = now
+        try:
+            with open(INTERNAL_KEY_FILE, "r", encoding="utf-8") as f:
+                _ikey["v"] = f.read().strip()
+        except OSError:
+            _ikey["v"] = ""
+    return _ikey["v"]
 
 
 # ---------------------------------------------------------------- 语言判断
@@ -189,6 +209,9 @@ def trans_upstream(text, src="zh", dst="en", model=None, token=""):
     }).encode()
     headers = {"Content-Type": "application/json",
                "Authorization": "Bearer " + (token or CLIENT_TOKEN or "")}
+    k = internal_key()
+    if k:
+        headers["X-Relay-Internal"] = k
     st, data = _http_json(RELAY_URL + "/v1/chat/completions", body=body,
                           headers=headers, timeout=60,
                           context=_relay_ctx() if _u.scheme == "https" else None)
@@ -237,18 +260,33 @@ def trans_text_out(text, model, spoke_zh=True, token=""):
 
 
 def rewrite_messages(payload, model, token=""):
-    """把用户消息翻成英文；返回这一轮里用户是否说了中文"""
+    """只翻 role=user 的文本。system / developer / assistant / tool 一律原样保留。
+
+    spoke_zh 只看**本轮**（最后一条 user 消息），不看历史：
+    历史里说过中文，不该让这一轮的英文提问被翻回中文。
+    工具调用、图片这类非文本内容也不碰。
+    """
+    msgs = payload.get("messages") or []
+    last_user = -1
+    for i, m in enumerate(msgs):
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user = i
+
     spoke_zh = False
-    for m in payload.get("messages") or []:
+    for i, m in enumerate(msgs):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
         c = m.get("content")
+        did = False
         if isinstance(c, str):
             m["content"], did = trans_text_in(c, model, token)
-            spoke_zh = spoke_zh or did
         elif isinstance(c, list):
             for part in c:
                 if isinstance(part, dict) and part.get("type") == "text":
-                    part["text"], did = trans_text_in(part.get("text", ""), model, token)
-                    spoke_zh = spoke_zh or did
+                    part["text"], one = trans_text_in(part.get("text", ""), model, token)
+                    did = did or one
+        if i == last_user:
+            spoke_zh = did
     if MODE == "always":
         spoke_zh = True
     return payload, spoke_zh
@@ -429,10 +467,9 @@ class Trans(BaseHTTPRequestHandler):
                 log("WARN", "401 %s" % path)
             return self._json(401, {"error": {"message": "token 不对", "type": "auth_error"}})
 
-        # 限流跟 8080 同一套：同一令牌在哪个端口用都算在一起
-        if self.ident and not core.STORE.rate_ok(self.tok_raw, self.ident.get("rpm") or 0):
-            return self._json(429, {"error": {
-                "message": "这个令牌每分钟次数用完了", "type": "rate_limited"}})
+        # 额度不在这一层记。账只有一本，在 relay.py 里。
+        # 这一层替用户发出去的那一次会带 X-Relay-Quota: 1，由 relay 记 1 次；
+        # 为了翻译而额外调的那几次不带，所以不会多扣。
 
         if not (path == "/v1" or path.startswith("/v1/")):
             return self._json(404, {"error": {"message": "只转发 /v1/*"}})
@@ -460,7 +497,7 @@ class Trans(BaseHTTPRequestHandler):
 
         return self._plain(method, target, raw, t0, payload, spoke_zh)
 
-    def _headers(self):
+    def _headers(self, quota=False):
         h = {}
         for k, v in self.headers.items():
             if k.lower() in DROP_REQ:
@@ -471,6 +508,11 @@ class Trans(BaseHTTPRequestHandler):
         tok = self.tok_raw or CLIENT_TOKEN
         if tok:
             h["Authorization"] = "Bearer " + tok
+        k = internal_key()
+        if k:
+            h["X-Relay-Internal"] = k     # 告诉 relay：这次是本机翻译层转发
+        if quota:
+            h["X-Relay-Quota"] = "1"      # 但这一发代表用户的一次请求，要记额度
         self._hop = h
         return h
 
@@ -478,7 +520,7 @@ class Trans(BaseHTTPRequestHandler):
         conn = None
         try:
             conn = self._conn()
-            h = self._headers()
+            h = self._headers(quota=True)
             if raw:
                 h["Content-Length"] = str(len(raw))
             conn.request(method, target, body=raw if raw else None, headers=h)
@@ -532,7 +574,7 @@ class Trans(BaseHTTPRequestHandler):
         try:
             conn = self._conn()
             raw = json.dumps(payload, ensure_ascii=False).encode()
-            h = self._headers()
+            h = self._headers(quota=True)
             h["Content-Length"] = str(len(raw))
             conn.request("POST", target, body=raw, headers=h)
             r = conn.getresponse()
