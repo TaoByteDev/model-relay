@@ -22,20 +22,17 @@ jobs:
         with:
           go-version: '1.23'
 
-      - name: Read version
-        id: v
-        run: echo "ver=$(sed -n 's/^Version: *//p' packaging/debian/control | head -1)" >> "$GITHUB_OUTPUT"
-
       - name: Build packages
         run: |
           chmod +x build.sh
           ./build.sh
+          ls -l dist/
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.v.outputs.ver }}
-          name: model-relay v${{ steps.v.outputs.ver }}
+          tag_name: v1.1.0
+          name: model-relay v1.1.0
           body: |
             ## 两个文件，装完就能用
 
@@ -44,7 +41,7 @@ jobs:
             sudo dpkg -i model-relay_1.1.0_all.deb
             sudo model-relay setup
             ```
-            `setup` 问两个问题（上游地址、上游 key），然后把**接入地址**和**配对令牌**打出来。
+            `setup` 问几个问题（上游地址、上游 key、要哪些模型、开不开翻译层），然后把**接入地址**和**配对令牌**打出来。
 
             **Windows（你那台）**
 
@@ -63,5 +60,5 @@ jobs:
             - **probe**：`sudo model-relay probe` 探一下上游模型支不支持工具调用，决定 Claude Code 能不能接
           files: |
             dist/modelrelay.exe
-            dist/model-relay_${{ steps.v.outputs.ver }}_all.deb
+            dist/model-relay_1.1.0_all.deb
           fail_on_unmatched_files: true
