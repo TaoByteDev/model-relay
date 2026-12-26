@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 relay.env
 *.log
+dist/
+build/
