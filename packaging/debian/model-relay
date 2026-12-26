@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# model-relay 管理命令
+set -uo pipefail
+
+ENVFILE=/etc/model-relay/relay.env
+SVC=model-relay
+PORT=8080
+
+c_ok()   { printf '\033[32m%s\033[0m\n' "$*"; }
+c_warn() { printf '\033[33m%s\033[0m\n' "$*"; }
+c_err()  { printf '\033[31m%s\033[0m\n' "$*"; }
+
+need_root() {
+    if [ "$(id -u)" != 0 ]; then
+        c_err "这个命令要用 root：sudo model-relay $*"
+        exit 1
+    fi
+}
+
+get_val() {   # get_val KEY file
+    grep -E "^$1=" "$2" 2>/dev/null | head -1 | cut -d= -f2-
+}
+
+lan_ip() {
+    ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'
+}
+
+ts_ip() {
+    ip -4 -o addr show tailscale0 2>/dev/null \
+        | awk '{print $4}' | cut -d/ -f1 | head -1
+}
+
+show_urls() {
+    local lan ts token
+    lan=$(lan_ip)
+    ts=$(ts_ip)
+    token=$(get_val CLIENT_TOKEN "$ENVFILE")
+    local port
+    port=$(get_val LISTEN_PORT "$ENVFILE")
+    port=${port:-$PORT}
+
+    echo
+    c_ok "这个中继的接入地址："
+    [ -n "$lan" ] && echo "  局域网   http://$lan:$port/v1"
+    if [ -n "$ts" ]; then
+        echo "  远程     http://$ts:$port/v1      （Tailscale）"
+        local host
+        host=$(hostname)
+        echo "  远程     http://$host:$port/v1      （MagicDNS，装了 Tailscale 的机器可直接用主机名）"
+    else
+        c_warn "  远程     没检测到 Tailscale。想外网用就装一个：curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up"
+    fi
+    echo
+    c_ok "配对令牌："
+    echo "  $token"
+    echo
+    echo "Windows 上双击 modelrelay.exe，会自动扫到这台机器，把令牌贴进去就行。"
+    echo
+}
+
+cmd_setup() {
+    need_root setup
+    local cur_up cur_key cur_models cur_token
+    cur_up=$(get_val UPSTREAM_BASE "$ENVFILE");          cur_up=${cur_up:-http://127.0.0.1:8000/v1}
+    cur_key=$(get_val UPSTREAM_KEY "$ENVFILE")
+    cur_models=$(get_val ALLOW_MODELS "$ENVFILE")
+    cur_token=$(get_val CLIENT_TOKEN "$ENVFILE")
+
+    echo "=== model-relay 配置向导 ==="
+    echo
+    echo "先填上游：就是那台机器上原来那个模型服务的地址，"
+    echo "一般形如 http://127.0.0.1:8000/v1 或 http://10.0.0.9:8000/v1"
+    echo
+    read -r -p "上游地址 [$cur_up]: " up;   up=${up:-$cur_up}
+    read -r -p "上游 API Key（没有就空着回车）: " key
+    [ -z "$key" ] && key=$cur_key
+    read -r -p "允许的模型（逗号分隔，留空=全部）[$cur_models]: " models
+    [ -z "$models" ] && models=$cur_models
+
+    local token=$cur_token
+    if [ -z "$token" ] || [ "$token" = "换成你自己生成的48位十六进制" ]; then
+        token=$(openssl rand -hex 24 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-48)
+    fi
+
+    local port
+    port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-$PORT}
+
+    umask 077
+    cat > "$ENVFILE" <<EOF
+# model-relay 配置 —— 这个文件里有真 key，权限必须是 600
+UPSTREAM_BASE=$up
+UPSTREAM_KEY=$key
+CLIENT_TOKEN=$token
+LISTEN_HOST=0.0.0.0
+LISTEN_PORT=$port
+ALLOW_MODELS=$models
+MAX_CONCURRENT=8
+QUEUE_WAIT=30
+MAX_BODY_MB=32
+CONNECT_TIMEOUT=15
+READ_TIMEOUT=600
+RETRIES=2
+LOG_LEVEL=info
+EOF
+    chmod 600 "$ENVFILE"
+    chown root:root "$ENVFILE" 2>/dev/null || true
+
+    systemctl enable "$SVC" >/dev/null 2>&1
+    systemctl restart "$SVC"
+    sleep 1
+
+    if systemctl is-active --quiet "$SVC"; then
+        c_ok "=== 装好了，服务已经在跑 ==="
+        echo
+        echo "先在服务器本机验一下上游通不通："
+        if curl -fsS -m 5 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+            c_ok "  网关自身正常"
+        else
+            c_warn "  网关没响应，看日志：journalctl -u $SVC -n 50"
+        fi
+        show_urls
+    else
+        c_err "服务没起来，看这个："
+        journalctl -u "$SVC" -n 20 --no-pager
+        exit 1
+    fi
+}
+
+cmd_url()    { need_root url;    show_urls; }
+cmd_token()  { need_root token;  get_val CLIENT_TOKEN "$ENVFILE"; echo; }
+
+cmd_status() {
+    systemctl status "$SVC" --no-pager -l 2>/dev/null | head -20
+    echo
+    echo "健康检查："
+    curl -s -m 5 "http://127.0.0.1:$(get_val LISTEN_PORT "$ENVFILE" || echo $PORT)/healthz" || echo "  （连不上）"
+    echo
+}
+
+cmd_test() {
+    need_root test
+    local port token model
+    port=$(get_val LISTEN_PORT "$ENVFILE"); port=${port:-$PORT}
+    token=$(get_val CLIENT_TOKEN "$ENVFILE")
+    model=$(get_val ALLOW_MODELS "$ENVFILE" | cut -d, -f1)
+
+    echo "1) 健康检查"
+    curl -s -m 5 "http://127.0.0.1:$port/healthz"; echo
+    echo "2) 模型列表"
+    curl -s -m 10 -H "Authorization: Bearer $token" "http://127.0.0.1:$port/v1/models" \
+        | head -c 400; echo
+    echo "3) 问一句"
+    [ -z "$model" ] && model="test"
+    curl -s -m 60 -X POST "http://127.0.0.1:$port/v1/chat/completions" \
+        -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+        -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"说一句话\"}]}" \
+        | head -c 400; echo
+}
+
+cmd_logs()  { need_root logs; journalctl -u "$SVC" -f; }
+
+cmd_off() {
+    need_root off
+    systemctl disable --now "$SVC"
+    c_ok "已停用。要重新开：sudo model-relay setup"
+}
+
+cmd_help() {
+    cat <<'EOF'
+model-relay —— 内网模型服务中继
+
+  sudo model-relay setup     配置向导（装完第一件事）
+  sudo model-relay url       看接入地址和配对令牌
+  sudo model-relay token     只看令牌
+  sudo model-relay test      本机三项测试
+  sudo model-relay status    服务状态 + 健康检查
+  sudo model-relay logs      实时看日志
+  sudo model-relay off       停用
+EOF
+}
+
+case "${1:-help}" in
+    setup)  cmd_setup ;;
+    url)    cmd_url ;;
+    token)  cmd_token ;;
+    status) cmd_status ;;
+    test)   cmd_test ;;
+    logs)   cmd_logs ;;
+    off)    cmd_off ;;
+    *)      cmd_help ;;
+esac
