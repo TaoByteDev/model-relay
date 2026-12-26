@@ -1,5 +1,7 @@
 # 网络行为清单（NETWORK_BEHAVIOR）
 
+**中文** ｜ [English](NETWORK_BEHAVIOR.en.md)
+
 审计对象：1.2.2。逐条列出代码里存在的外部连接，含目的地址、端口、协议、触发条件、传输内容与关闭方式。
 证据一律给源码行号；动态验证过的标 `VERIFIED`，只读代码的标 `CODE_REVIEWED`。
 

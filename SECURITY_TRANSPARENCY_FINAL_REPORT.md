@@ -1,5 +1,7 @@
 # model-relay 安全透明化与系统影响——最终审计总报告
 
+**中文** ｜ [English](SECURITY_TRANSPARENCY_FINAL_REPORT.en.md)
+
 审计对象：`TaoByteDev/model-relay` main 分支，版本 **1.2.2**。
 审计时 HEAD：`28c69f0`（本轮只新增文档，不改代码）。审计日：2026-12-26。
 审计性质：**自审**。不是第三方审计，不出具任何“安全认证”。
@@ -45,7 +47,7 @@
 | `relay.py`（8080） | 校验令牌 → 把 Authorization 换成上游 key → 请求体原样转发到 `UPSTREAM_BASE` → 上游响应（含 SSE）流式回给客户端 | 不解析 prompt、不存 prompt、不做模型路由、不重试 |
 | `translate.py`（8081） | 只把 `role=user` 的中文翻英文 → 发给 8080 → 把英文回复翻回中文 | 不碰 system/developer/assistant/tool；不改 tool_calls；不动图片 |
 | `client/main.go` | 扫局域网找中继 → 四项自检 → 确认证书指纹 → 写 `%AppData%` 配置 + 用户环境变量 | 不装服务、不装驱动、不改系统代理/DNS/防火墙、不开机自启、不常驻 |
-| deb 包 | 建系统用户 `model-relay`、装两个 unit、装管理命令 | **不会自动 enable/start**，要人工 `systemctl enable --now` |
+| deb 包 | 建系统用户 `model-relay`、装两个 unit、装管理命令 | 安装时 `systemctl enable`（开机自启），但**全新安装不立即启动**；配好后由 `setup` 拉起 |
 
 详细表：`docs/SYSTEM_IMPACT.md`、`docs/NETWORK_BEHAVIOR.md`。
 
@@ -81,7 +83,7 @@
 | 项 | 是否发生 | 条件 | 需管理员 | 可否拒绝 | 恢复 |
 | --- | --- | --- | --- | --- | --- |
 | 建系统用户/组 `model-relay` | 是 | `dpkg -i` | 是 | 不装就不建 | `apt purge` 删 |
-| systemd unit ×2 | 是（安装）；**不自启** | 安装；启动要人工 | 是 | 不 enable 就不跑 | `systemctl disable` + purge |
+| systemd unit ×2 | 是（安装时 `enable`，开机自启） | 安装；运行要配置好后 `setup` 启动 | 是 | `systemctl disable` + purge |
 | 监听端口 8080 / 8081 | 是 | 服务启动 | 否（非特权端口） | 改 `LISTEN_PORT` / `LISTEN_HOST` | 停服务 |
 | 防火墙规则 | **否** | — | — | — | — |
 | 系统代理 / DNS | **否** | — | — | — | — |

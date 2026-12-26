@@ -1,5 +1,7 @@
 # SBOM（软件物料清单）
 
+**中文** ｜ [English](README.en.md)
+
 ## 文件
 
 - `bom.json` — CycloneDX 1.5 JSON，对应 model-relay **1.2.2**。

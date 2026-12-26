@@ -1,5 +1,7 @@
 # 系统影响清单（SYSTEM_IMPACT）
 
+**中文** ｜ [English](SYSTEM_IMPACT.en.md)
+
 审计版本：1.2.2。所有“会发生”的条目都注明触发文件；没拿到实测的明确写 `NOT_VERIFIED`。
 本文不写“只影响必要部分”这种空话，逐项列。
 

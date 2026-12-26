@@ -1,5 +1,7 @@
 # 安全审计报告（v1.2.2）
 
+**中文** ｜ [English](SECURITY_AUDIT_REPORT.en.md)
+
 - 审计对象：`TaoByteDev/model-relay`，main 分支，版本 1.2.2
 - 审计时 HEAD：`28c69f0`（代码来自 `631f726` relay.py、`45fe194` client/main.go、`659d202` translate.py、`4f85c5e`/`881e5d3` 新增测试、`ca69bf4` 管理命令；之后的提交只是文档，不改代码）
 - 审计时间：2026-12-26
@@ -52,7 +54,7 @@
 | 17 | 配置文件权限 | 实跑 + 代码 | relay.env 600、tokens 640、internal.key 600、Windows config.json 600 | `VERIFIED`（Linux 侧） |
 | 18 | 敏感信息泄露 | 扫描 + 实跑 | 仓库无真 key；README 示例令牌易误判（F-02）；`/healthz` 报版本（F-06） | `VERIFIED` |
 | 19 | 第三方依赖与供应链 | 代码 | Python 零第三方依赖（仅标准库）；Go 仅标准库；无 `require` 条目 | `VERIFIED` |
-| 20 | 安装/更新/卸载脚本 | 代码 + 包结构 | postinst 建专用用户、不自启；purge 清配置；deb 未签名（F-14） | `PARTIALLY_VERIFIED` |
+| 20 | 安装/更新/卸载脚本 | 代码 + 包结构 | postinst 建专用用户并 `systemctl enable`（开机自启），但全新安装不立即启动；purge 清配置；deb 未签名（F-14） | `PARTIALLY_VERIFIED` |
 
 ## 四、发现的问题
 

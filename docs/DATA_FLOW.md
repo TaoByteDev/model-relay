@@ -1,5 +1,7 @@
 # 数据流（DATA_FLOW）
 
+**中文** ｜ [English](DATA_FLOW.en.md)
+
 审计版本：1.2.2（远端 main，文档提交前的最新代码）。
 本文只描述**代码实际走向**。带 `VERIFIED` 的句子有实测记录（见 `docs/TEST_EVIDENCE.md`），
 带 `CODE_REVIEWED` 的来自读代码，未做动态追踪。

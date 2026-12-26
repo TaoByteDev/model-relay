@@ -198,7 +198,7 @@ sudo model-relay token rm 搭档                        # 立刻吊销，下一�
 这个文件只有服务用户和 root 能读，客户端塞 `X-Relay-Internal` 头伪造不了——
 伪造的头会被丢掉，额度照扣（有测试盯着）。
 
-## 安全（1.2.2 整改后的默认值）
+## 安全（1.2.x 整改后的默认值）
 
 **认证**
 
@@ -294,7 +294,7 @@ python3 relay.py
 
 ## 自动化测试
 
-49 项行为测试，纯标准库，不装任何东西：
+64 项行为测试，纯标准库，不装任何东西：
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -309,6 +309,10 @@ python3 -m unittest discover -s tests -v
 当前 user 仍正常翻译，英文提问不被历史中文误判，多轮只动 user，图片和 tool_calls 原样保留；
 内部凭据文件自动生成且 0600，伪造 `X-Relay-Internal` 照样扣额度，真内部调用不扣，
 走 8081 一次请求只记 1 次，8080 用掉的额度算进 8081（同一本账）。
+
+1.3.0 新增（15 项 Python + 8 项 Go）：`MR_LANG=en|zh` 能切换所有给人看的文案（日志、HTTP 错误消息、
+向导提示），两种语言下响应字段和状态码完全一致，字典里没有的句子原样输出；Windows 客户端终于有了
+Go 测试（`tr`、`normalizePin`、`normBase`、`baseURL` 和三档 TLS 信任模式，含指纹错配、证书缺失必须拒绝）。
 
 手动玩一下也行：
 

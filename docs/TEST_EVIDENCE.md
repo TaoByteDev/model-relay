@@ -1,5 +1,7 @@
 # 测试证据（TEST_EVIDENCE）
 
+**中文** ｜ [English](TEST_EVIDENCE.en.md)
+
 记录时间：2026-12-26 13:38~13:40（UTC+8）。代码版本 1.2.2，远端 main。
 所有命令都是实际执行过的，输出照抄（长输出只截尾部）。没跑的项在最后单独列。
 
@@ -27,7 +29,7 @@ $ python3 -m py_compile relay.py translate.py mock_upstream.py tests/*.py
 ```
 `VERIFIED`
 
-## 2. 行为测试（49 项）
+## 2. 行为测试（49 项，1.2.2 记录；1.3.0 已增至 64 项，见 docs/TEST_EVIDENCE.en.md）
 
 ```
 $ python3 -m unittest discover -s tests
@@ -47,6 +49,9 @@ Ran 49 tests in 8.410s
 OK
 ```
 → 证明“仓库里的代码”本身能过，不是本地未提交的改动在过。
+
+1.3.0 重跑：`Ran 64 tests in 10.7s OK`（默认英文），`MR_LANG=zh` 下 `Ran 64 tests in 10.6s OK`。
+新增的 15 项在 `tests/test_i18n.py`，原有 49 项一项没删。Go 侧从“无测试文件”变为 8 项 PASS。
 
 ## 3. 真实双进程链路（本机起 3 个进程）
 
