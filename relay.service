@@ -1,0 +1,35 @@
+[Unit]
+Description=Model Relay Gateway (OpenAI-compatible)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+WorkingDirectory=/opt/relay
+EnvironmentFile=/opt/relay/relay.env
+ExecStart=/usr/bin/python3 /opt/relay/relay.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+# ---- 最小权限：只读、不可提权、独立临时目录 ----
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target
