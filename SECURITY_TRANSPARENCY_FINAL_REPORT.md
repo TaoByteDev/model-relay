@@ -42,7 +42,7 @@
 
 | 模块 | 它做什么 | 它不做什么 |
 | --- | --- | --- |
-| `relay.py`（8080） | 校验令牌 → 改 Authorization 为上游 key → 把请求体原样转发到 `UPSTREAM_BASE` → 把上游响应（含 SSE）流式回给客户端 | 不解析 prompt、不存 prompt、不做模型路由、不重试 |
+| `relay.py`（8080） | 校验令牌 → 把 Authorization 换成上游 key → 请求体原样转发到 `UPSTREAM_BASE` → 上游响应（含 SSE）流式回给客户端 | 不解析 prompt、不存 prompt、不做模型路由、不重试 |
 | `translate.py`（8081） | 只把 `role=user` 的中文翻英文 → 发给 8080 → 把英文回复翻回中文 | 不碰 system/developer/assistant/tool；不改 tool_calls；不动图片 |
 | `client/main.go` | 扫局域网找中继 → 四项自检 → 确认证书指纹 → 写 `%AppData%` 配置 + 用户环境变量 | 不装服务、不装驱动、不改系统代理/DNS/防火墙、不开机自启、不常驻 |
 | deb 包 | 建系统用户 `model-relay`、装两个 unit、装管理命令 | **不会自动 enable/start**，要人工 `systemctl enable --now` |
@@ -55,11 +55,11 @@
 
 | 路径 | 动作 | 触发 | 证据 |
 | --- | --- | --- | --- |
-| `/etc/model-relay/relay.env` | 读 | 启动 | `relay.py` 环境变量加载【VERIFIED】（实跑） |
-| `/etc/model-relay/tokens` | 读（每 5s 重载） | 启动 + 定时 | `TOKENS_RELOAD_SEC`【VERIFIED】 |
-| `/run/model-relay/internal.key` | 读写 | 启动 | `INTERNAL_KEY_FILE`，实跑后 0600、65 B【VERIFIED】 |
+| `/etc/model-relay/relay.env` | 读 | 启动 | 环境变量加载【VERIFIED】（实跑） |
+| `/etc/model-relay/tokens` | 读（默认每 2s 重载，`TOKENS_RELOAD_SEC`） | 启动 + 定时 | 【VERIFIED】 |
+| `/run/model-relay/internal.key` | 读写（已存在则沿用，不重建） | 启动 | `relay.py:260-289`，实跑后 0600、65 B【VERIFIED】 |
 | `/etc/model-relay/{cert,key}.pem` | 读 | `tls on` 后 | `TLS_CERT/TLS_KEY`【CODE_REVIEWED】 |
-| `/usr/bin/` 下两个脚本、两个 unit | 安装 | `dpkg -i` | deb 内容核对【VERIFIED】 |
+| `/usr/bin/model-relay*`、`/lib/systemd/system/model-relay*.service` | 安装 | `dpkg -i` | deb 内容核对【VERIFIED】 |
 | journald 日志 | 写 | 运行 | 只有 ts/客户端地址/方法/路径/状态/RPM/tok 指纹【VERIFIED】 |
 
 不读任何其他路径；不读用户 home；不读 SSH 密钥；不读浏览器数据【CODE_REVIEWED】。
@@ -69,9 +69,9 @@
 
 | 路径 / 位置 | 动作 | 触发 | 证据 |
 | --- | --- | --- | --- |
-| `%AppData%\model-relay\config.json` | 创建/读写（0600） | init / 向导 | `os.UserConfigDir()`【CODE_REVIEWED，用 XDG 验证过路径逻辑】 |
-| 用户环境变量 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | 写入（setx 用户级） | 向导确认后 | `client/main.go:542`【CODE_REVIEWED：无 Windows 机可实跑】 |
-| 注册表 | 除了用户环境变量（本质就是 HKCU\Environment）不碰其他键 | — | 【CODE_REVIEWED】 |
+| `%AppData%\model-relay\config.json` | 创建/读写（0600） | init / 向导 | `os.UserConfigDir()`【CODE_REVIEWED，用 XDG 验过路径逻辑】 |
+| 用户环境变量 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | 写入（`setx`，用户级，`client/main.go:542`） | 向导确认后 | 【CODE_REVIEWED：无 Windows 机可实跑】 |
+| 注册表 | 除用户环境变量（HKCU\Environment）不碰其他键 | — | 【CODE_REVIEWED】 |
 
 不写系统目录、不写 Program Files、不建服务、不建计划任务、不建自启动项【CODE_REVIEWED】。
 **卸载**：无 `uninstall` 子命令（F-13）；手动删 `%AppData%\model-relay` + 清三个变量，三步写进 `docs/SYSTEM_IMPACT.md`。
@@ -82,13 +82,13 @@
 | --- | --- | --- | --- | --- | --- |
 | 建系统用户/组 `model-relay` | 是 | `dpkg -i` | 是 | 不装就不建 | `apt purge` 删 |
 | systemd unit ×2 | 是（安装）；**不自启** | 安装；启动要人工 | 是 | 不 enable 就不跑 | `systemctl disable` + purge |
-| 监听端口 8080 / 8081 | 是 | 服务启动 | 否（非 root 端口） | 改 `LISTEN_PORT` | 停服务 |
+| 监听端口 8080 / 8081 | 是 | 服务启动 | 否（非特权端口） | 改 `LISTEN_PORT` / `LISTEN_HOST` | 停服务 |
 | 防火墙规则 | **否** | — | — | — | — |
 | 系统代理 / DNS | **否** | — | — | — | — |
 | 系统证书存储 | **否**（自签证书不导入信任库） | — | — | — | — |
 | 驱动 | **否** | — | — | — | — |
 | Windows 服务 / 计划任务 / 开机启动 | **否** | — | — | — | — |
-| PATH 修改 | **否**（只写字自己的三个 `OPENAI_*` 变量） | — | — | — | 删变量 |
+| PATH 修改 | **否**（只写自己的三个 `OPENAI_*` 变量） | — | — | — | 删变量 |
 
 不能写“绝对不会”的项目（无 Windows 实机、无 systemd 实机）已标 `CODE_REVIEWED`，见第 17 章。
 
@@ -117,7 +117,7 @@
 详见 `docs/DATA_FLOW.md`。三句话：
 
 1. 不开翻译层：`Windows → 8080 → 上游`，prompt 不落盘，只在上游服务端留痕。
-2. 开翻译层：`Windows → 8081 → （译中文→英文）→ 8080 → 上游 → （译回中文）→ Windows`。中间转发的那份英文文本仍然只发给**同一个内网上游**。
+2. 开翻译层：`Windows → 8081 →（译中文→英文）→ 8080 → 上游 →（译回中文）→ Windows`。中间转发的那份英文文本仍然只发给**同一个内网上游**。
 3. 只有你显式 `model-relay google on` 之后，翻译文本才会发到 Google；此时**除了 prompt 文本，还有你的来源 IP**对 Google 可见【CODE_REVIEWED】。
 
 日志里不会有 prompt：日志行只有地址/方法/路径/状态/耗时/RPM/令牌指纹【VERIFIED，实跑看过日志原文】。
@@ -145,7 +145,7 @@
 ## 10. 依赖和供应链情况
 
 - Python：**零第三方依赖**，只用标准库【VERIFIED：`py_compile` + 运行时只靠 stdlib 能起】。
-- Go：**零第三方模块**，`go.mod` 无 `require`【VERIFIED：“go vet” 需下载任何模块，实测无网也能编译】。
+- Go：**零第三方模块**，`go.mod` 无 `require`【VERIFIED：无网也能编译】。
 - deb：`Depends: python3 (>= 3.8), adduser, passwd`【VERIFIED：`dpkg-deb -f`】。
 - SBOM：`sbom/bom.json`（CycloneDX 1.5，`components: []` 是真实结果）【VERIFIED：`json.load` 通过】。
 - 许可证：仓库**没有 LICENSE 文件**，SBOM 不声明许可证（不编造）。
@@ -158,21 +158,21 @@
 
 | 编号 | 级别 | 问题 | 位置 |
 | --- | --- | --- | --- |
-| F-01 | P2 | 指纹固定模式不校证书有效期/主机名 | `client/main.go:97-118` |
+| F-01 | P2 | 指纹固定模式不校证书有效期/主机名 | `client/main.go:103-118` |
 | F-02 | P3 | README 示例令牌像真令牌 | `README.md:46,75` |
-| F-03 | P3 | `relay.env` 注释与实现不符（重启不换 key） | `packaging/debian/relay.env:9` |
-| F-04 | P2 | 向导扫 /24 全段，无开关 | `client/main.go:300-343,715` |
+| F-03 | P3 | `relay.env` 注释与实现不符（重启不换 key） | `packaging/debian/relay.env:9` vs `relay.py:261` |
+| F-04 | P2 | 向导扫 /24 全段，无开关 | `client/main.go:300-343`、`:715` |
 | F-05 | P3 | 首次信任 TOFU 可被中间人误导 | `client/main.go:136-157` |
-| F-06 | P3 | `/healthz` 无鉴权且报版本号 | `relay.py:445-451` / `translate.py:378-381` |
-| F-07 | P3 | 自定义头（含 Cookie）透传上游 | `relay.py:565-580` |
+| F-06 | P3 | `/healthz` 无鉴权且报版本号 | `relay.py:428-433` / `translate.py:378-381` |
+| F-07 | P3 | 自定义头（含 Cookie）透传上游 | `relay.py:571-580` |
 | F-08 | P3 | 不校 Host 头 / 无 DNS rebinding 防护 | 两服务 |
-| F-09 | P3 | Google 后端把文本放 URL query | `translate.py:169-174` |
-| F-10 | P3 | 翻译失败 fail-open（原文直发） | `translate.py:227-237` |
-| F-11 | P4 | `internal.key` 同组可读 | `relay.py:70,317-330` |
+| F-09 | P3 | Google 后端把文本放 URL query | `translate.py:170-174` |
+| F-10 | P3 | 翻译失败 fail-open（原文直发） | `translate.py:233-236` |
+| F-11 | P4 | `internal.key` 同组可读 | `relay.py:70,260-289,370-373` |
 | F-12 | P2 | Windows 客户端零测试 | `client/` |
-| F-13 | P3 | 客户端无卸载命令 | `client/main.go` |
+| F-13 | P3 | 客户端无卸载命令 | `client/main.go`（setx `:542`） |
 | F-14 | P4 | deb 无 GPG 签名、exe 无代码签名 | `build.sh` / CI |
-| F-15 | P4 | 转发路径未规范化 | `relay.py:561-570` |
+| F-15 | P4 | 转发路径未规范化 | `relay.py:562-569` |
 
 详细复现与代码位置：`docs/SECURITY_AUDIT_REPORT.md`。
 
@@ -217,7 +217,7 @@ v1.2.1 / 1.2.2 的逐项原文报告保留在提交 `28c69f0` 的 `SECURITY.md` 
 | 单元/集成测试 | `python3 -m unittest discover -s tests -v` | **Ran 49 tests — OK**（本地 8.525s；远端 clone 8.410s OK）【VERIFIED】 |
 | Go 静态检查 | `go vet ./...` | 无输出【VERIFIED】 |
 | Go 测试 | `go test ./...` | `[no test files]` → 客户端无测试（F-12）【NOT_APPLICABLE / 缺口】 |
-| Go 编译 | `GOOS=windows go build -trimpath` | 5,821,952 B 成功【VERIFIED】 |
+| Go 编译 | `GOOS=windows go build -trimpath -ldflags "-s -w"` | 5,821,952 B 成功【VERIFIED】 |
 | 打包 | `bash build.sh` | exe + deb 均成功；deb 24,696 B【VERIFIED】 |
 | 三进程实测 | mock 19101 + relay 19102 + translate 19103 | 监听地址、文件权限、日志、翻译链路均符合预期【VERIFIED】 |
 | Secret 扫描 | `grep` 高危模式 | 仅 README 两个示例值（F-02），无私钥、无真 key【VERIFIED】 |
@@ -233,19 +233,19 @@ v1.2.1 / 1.2.2 的逐项原文报告保留在提交 `28c69f0` 的 `SECURITY.md` 
 | Debian 卸载/残留 | **未验**【NOT_VERIFIED】 | 只读了 postrm 逻辑，没真 purge |
 | Windows 安装前/后 | **未做**【NOT_VERIFIED】 | 无 Windows 实机/虚拟机 |
 | Windows 运行监视 | **未做**【NOT_VERIFIED】 | 同上 |
-| Windows 卸载与残留 | **未做**【NOT_VERIFIED】 | 同上；已按要求如实标为未验证 |
+| Windows 卸载与残留 | **未做**【NOT_VERIFIED】 | 同上 |
 
 → **Windows 虚拟机测试：未完成。** 这是本轮最大的验证缺口。
 
 ## 16. 剩余风险
 
-1. 你只有一枚 Windows 机器可测，所有 Windows 侧结论都停在“读代码”。
+1. 只有 Linux 一侧被实测，所有 Windows 侧结论都停在“读代码”。
 2. 上游模型服务到底记多少、存多久，不可控、不可验。
 3. 有 root 的舅舅在信任边界之外：他能看、能改、能重放。
 4. 同一令牌多人共用时无法区分是谁在用（日志只有指纹）。
 5. 自签证书过期后仍能连（F-01）。
 6. 翻译层 fail-open，上游可能收到本应翻译但没翻的中文（F-10）。
-7. 翻译层默认只听 127.0.0.1，意味着要么同机跑，要么你手动改成对外开放（或走 Tailscale）。
+7. 翻译层默认只听 127.0.0.1，意味着要么同机跑，要么你手动改对外（或走 Tailscale）。
 
 ## 17. 无法验证的内容（清单）
 
@@ -258,7 +258,7 @@ v1.2.1 / 1.2.2 的逐项原文报告保留在提交 `28c69f0` 的 `SECURITY.md` 
 | Google 翻译真实可用性与返回格式 | 本机无外网【NOT_VERIFIED】 |
 | `tailscale.com` 连通性检查的实际结果 | 无外网【NOT_VERIFIED】 |
 | Actions 发版流程 | 无 CI 凭据、不能触发【NOT_VERIFIED】 |
-| 构建可复现性（两次构建字节致） | 未做双跑比对，Go 默认也不保证【NOT_VERIFIED】 |
+| 构建可复现性（两次构建字节一致） | 未做双跑比对，Go 默认也不保证【NOT_VERIFIED】 |
 | 对抗真实漏洞利用的渗透效果 | 未做渗透测试【NOT_APPLICABLE】 |
 
 ## 18. 对普通用户的影响说明

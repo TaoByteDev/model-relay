@@ -3,6 +3,7 @@
 - 审计对象：`TaoByteDev/model-relay`，main 分支，版本 1.2.2
 - 审计时 HEAD：`28c69f0`（代码来自 `631f726` relay.py、`45fe194` client/main.go、`659d202` translate.py、`4f85c5e`/`881e5d3` 新增测试、`ca69bf4` 管理命令；之后的提交只是文档，不改代码）
 - 审计时间：2026-12-26
+- 审计工具：python3、unittest、py_compile、go vet、go build、openssl、dpkg-deb、ss、curl、grep（无静态分析器，无 fuzzer）
 - 审计人：本项目维护者（自审，不是第三方审计）
 - 环境：Linux 云主机，Python 3.12.11 / Go 1.23.0，非 root，无 systemd，无外网
 
@@ -35,45 +36,45 @@
 | 1 | 身份认证与授权 | 代码 + 测试 | 无令牌拒绝启动；非 `/healthz` 全部 401；多令牌隔离；`/whoami` 只看自己 | `VERIFIED` |
 | 2 | 令牌存储与日志脱敏 | 代码 + 实跑 | 令牌文件 640 root:model-relay；日志只 6 位指纹；无 prompt | `VERIFIED` |
 | 3 | HTTPS 证书验证（客户端） | 代码 + 真证书实测 | 三档：CA 完整校验 / 指纹固定 / 系统根。无条件跳过已删 | `VERIFIED`（自签 + 错配场景）；有效期校验缺失见 F-01 |
-| 4 | TLS 配置 | 代码 | 服务端最低 TLS1.2；无 TLS1.0/1.1 | `CODE_REVIEWED` |
+| 4 | TLS 配置 | 代码 | 服务端最低 TLS1.2；客户端 `MinVersion: TLS1.2` | `CODE_REVIEWED` |
 | 5 | 上游地址校验 | 代码 | 上游只能来自 `relay.env`，不受请求控制；不存在 SSRF 到任意地址 | `CODE_REVIEWED` |
-| 6 | SSRF 风险 | 代码 | 同上；请求路径可含未规范化的 `..`（F-15，低） | `CODE_REVIEWED` |
+| 6 | SSRF 风险 | 代码 | 同上；请求路径可含未规范化的 `..`（F-15） | `CODE_REVIEWED` |
 | 7 | DNS rebinding | 代码 | 无 Host 头校验（F-08）；但需 Bearer 令牌 + CORS 默认关 | `CODE_REVIEWED` |
-| 8 | 请求边界/走私 | 代码 + 测试 | `Transfer-Encoding` 非 identity → 411；坏 CL → 400；超限 → 413；短体 → 400 | `VERIFIED` |
-| 9 | 请求头转发 | 代码 | hop-by-hop/host/authorization/x-api-key 剔除；其余（含 Cookie）透传（F-07） | `VERIFIED`（部分） |
-| 10 | 请求体大小限制 | 代码 + 测试 | relay 32MB / translate 32MB，可配；读前 fail fast | `VERIFIED` |
+| 8 | 请求边界/走私 | 代码 + 测试 | 不支持的 `Transfer-Encoding` → 411；坏 CL → 400；超限 → 413；短体 → 400（`relay.py:506-558`） | `VERIFIED` |
+| 9 | 请求头转发 | 代码 | `STRIP_REQUEST` 剔 hop-by-hop/host/authorization/x-api-key/content-length/accept-encoding（`relay.py:93-94`）；其余（含 Cookie）透传（F-07） | `VERIFIED`（部分） |
+| 10 | 请求体大小限制 | 代码 + 测试 | relay 32MB（`relay.py:76`）、translate 32MB（`translate.py:63`），可配；读前 fail fast | `VERIFIED` |
 | 11 | SSE 流式 | 代码 + 实测 | `read1()` 逐块、chunked、`no-cache`、`X-Accel-Buffering:no`；翻译层补发 finish_reason/usage | `VERIFIED` |
 | 12 | 错误处理 | 代码 | 上游不可达 502；并发队列满 429；客户端断开不刷栈 | `CODE_REVIEWED` |
-| 13 | 并发与资源耗尽 | 代码 | `MAX_CONCURRENT=8` + 30s 排队；`LimitNOFILE=8192`；线程型服务（有上限） | `CODE_REVIEWED` |
+| 13 | 并发与资源耗尽 | 代码 | `MAX_CONCURRENT=8`（`relay.py:97`）+ 排队超时；`LimitNOFILE=8192`；线程型服务（有上限） | `CODE_REVIEWED` |
 | 14 | RPM 限流语义 | 代码 + 测试 | 一本账记在 relay；内部翻译不扣；伪造头照扣 | `VERIFIED` |
 | 15 | 消息角色区分 | 代码 + 实测 | 只翻 `role=user`；system/developer/assistant/tool 不动 | `VERIFIED` |
-| 16 | 翻译数据隐私边界 | 代码 | 默认 `upstream`（不出内网）；`google` 必显式（F-09：文本进 URL query） | `CODE_REVIEWED` |
-| 17 | 配置文件权限 | 实跑 + 代码 | relay.env 600、tokens 640、internal.key 600、Windows config.json 600 | `VERIFIED` |
+| 16 | 翻译数据隐私边界 | 代码 | 默认 `upstream`（不出内网）；`google` 必显式（F-09） | `CODE_REVIEWED` |
+| 17 | 配置文件权限 | 实跑 + 代码 | relay.env 600、tokens 640、internal.key 600、Windows config.json 600 | `VERIFIED`（Linux 侧） |
 | 18 | 敏感信息泄露 | 扫描 + 实跑 | 仓库无真 key；README 示例令牌易误判（F-02）；`/healthz` 报版本（F-06） | `VERIFIED` |
-| 19 | 第三方依赖与供应链 | 代码 | Python 零第三方依赖（仅标准库）；Go 仅标准库；无 `go.sum` 条目 | `VERIFIED` |
+| 19 | 第三方依赖与供应链 | 代码 | Python 零第三方依赖（仅标准库）；Go 仅标准库；无 `require` 条目 | `VERIFIED` |
 | 20 | 安装/更新/卸载脚本 | 代码 + 包结构 | postinst 建专用用户、不自启；purge 清配置；deb 未签名（F-14） | `PARTIALLY_VERIFIED` |
 
 ## 四、发现的问题
 
-严重度：P0 阻断 / P1 高危 / P2 中 / P3 低 / P4 信息。本轮**没有 P0、P1**。
+严重度：P0 阻断 / P1 高危 / P2 中 / P3 低 / P4 信息。本轮**没有 P0、P1**。行号均已 Grep 复核。
 
 | 编号 | 严重度 | 问题 | 位置 | 状态 |
 | --- | --- | --- | --- | --- |
-| F-01 | P2 | 指纹固定模式下**不校验证书有效期与主机名**（`InsecureSkipVerify: true` + 只比 SHA-256）。证书过期后仍然能连 | `client/main.go:97-118` | 未修 |
+| F-01 | P2 | 指纹固定模式下**不校验证书有效期与主机名**（`InsecureSkipVerify: true` + 只比 SHA-256）。证书过期后仍然能连 | `client/main.go:103-118` | 未修 |
 | F-02 | P3 | README 里的示例令牌是 48 位十六进制，长得像真令牌，易被当成泄露或直接拿来用 | `README.md:46,75` | 未修 |
-| F-03 | P3 | `relay.env` 注释写“重启就换新的，不落盘”，实现是“已有则沿用”（重启**不**换） | `packaging/debian/relay.env:9` | 未修（README/SECURITY 已改口） |
-| F-04 | P2 | Windows 向导启动即扫本机所在 /24 全段（254×N 个 GET），无开关、无速率限制，可能触达非预期设备 | `client/main.go:300-343,715` | 未修（已写入透明文档） |
-| F-05 | P3 | `fetchCert()` 为拿指纹跳过证书校验；首次信任时若已在中间人网络中，会信任错证书（TOFU 固有） | `client/main.go:136-157` | 未修（设计取舍，已文档化） |
-| F-06 | P3 | `/healthz` 无鉴权且报精确版本号，可被用来做版本指纹识别 | `relay.py:445-451`、`translate.py:378-381` | 未修（有意保留，便于探活） |
-| F-07 | P3 | relay 把客户端除黑名单外的**所有头**（含 Cookie、Referer）透传给上游 | `relay.py:565-580` | 未修（可能需要透传自定义头） |
-| F-08 | P3 | 两个服务都不校验 `Host` 头，无 DNS rebinding 防护；靠令牌 + CORS 关闭兼容 | `relay.py`、`translate.py` | 未修 |
-| F-09 | P3 | `google` 后端把待翻译文本放进 URL query，会进第三方访问日志（即使走 HTTPS） | `translate.py:169-174` | 未修（该接口本身只支持这种用法） |
-| F-10 | P3 | 翻译失败是 fail-open：原样把中文发给上游，只打一条 WARN | `translate.py:227-237` | 未修（保可用性，有意选择） |
-| F-11 | P4 | `internal.key` 对 `model-relay` 组可读，同机同组进程可伪造内部调用（不额外扩大信任面：它已能读代码） | `relay.py:70,317-330` | 已文档化 |
+| F-03 | P3 | `relay.env` 注释写“重启就换新的，不落盘”，实现是“已有则沿用”（`relay.py:261` 的 docstring 自己写的是“重启不换钥匙”） | `packaging/debian/relay.env:9` | 未修（README/SECURITY 已改口） |
+| F-04 | P2 | Windows 向导启动即扫本机所在 /24 全段（254×N 个 GET），无开关、无速率限制（128 并发） | `client/main.go:300-343`、调用点 `:715` | 未修（已写入透明文档） |
+| F-05 | P3 | `fetchCert()` 为拿指纹跳过证书校验；首次信任时若已在中间人网络中，会信任错证书（TOFU 固有） | `client/main.go:136-157`（跳过在校验在 `:147`） | 未修（设计取舍，已文档化） |
+| F-06 | P3 | `/healthz` 无鉴权且报精确版本号，可被用来做版本指纹识别 | `relay.py:428-433`、`translate.py:378-381` | 未修（有意保留，便于探活） |
+| F-07 | P3 | relay 把客户端除黑名单外的**所有头**（含 Cookie、Referer）透传给上游 | `relay.py:571-580` | 未修（可能需要透传自定义头） |
+| F-08 | P3 | 两个服务都不校验 `Host` 头，无 DNS rebinding 防护；靠令牌 + CORS 关闭兼容 | `relay.py`、`translate.py` 全文 | 未修 |
+| F-09 | P3 | `google` 后端把待翻译文本放进 URL query，会进第三方访问日志（即使走 HTTPS） | `translate.py:170-174` | 未修（该接口本身只支持这种用法） |
+| F-10 | P3 | 翻译失败是 fail-open：原样把中文发给上游，只打一条 WARN | `translate.py:233-236` | 未修（保可用性，有意选择） |
+| F-11 | P4 | `internal.key` 对 `model-relay` 组可读，同机同组进程可伪造内部调用 | 常量 `relay.py:70`；生成/读取 `:260-289`；校验 `:370-373` | 已文档化 |
 | F-12 | P2 | **Windows 客户端零自动化测试**（`go test` 输出 `[no test files]`），证书逻辑只靠手工实跑 | `client/` | 未修（本轮缺口） |
-| F-13 | P3 | 客户端没有 `uninstall` 子命令，卸载靠手动三步 | `client/main.go` | 未修（文档给了步骤） |
+| F-13 | P3 | 客户端没有 `uninstall` 子命令，卸载靠手动三步 | `client/main.go`（setx 在 `:542`） | 未修（文档给了步骤） |
 | F-14 | P4 | deb 包未做 GPG 签名；仓库也不提供签名公钥 | `build.sh` / CI | 未修 |
-| F-15 | P4 | 转发路径未规范化（`..`、`//` 原样传给上游），上游可能解释为其他端点 | `relay.py:561-570` | 未修 |
+| F-15 | P4 | 转发路径未规范化（`..`、`//` 原样传给上游），上游可能解释为其他端点 | `relay.py:562-569` | 未修 |
 
 ### 本轮没有修代码的原因（不掩饰）
 
