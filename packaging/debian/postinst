@@ -1,0 +1,38 @@
+#!/bin/bash
+set -e
+
+if ! getent group model-relay >/dev/null 2>&1; then
+    addgroup --system model-relay >/dev/null 2>&1 || true
+fi
+if ! getent passwd model-relay >/dev/null 2>&1; then
+    adduser --system --ingroup model-relay --no-create-home \
+            --home /nonexistent --shell /usr/sbin/nologin model-relay >/dev/null 2>&1 || true
+fi
+
+chown -R root:root /opt/model-relay
+chmod 755 /opt/model-relay
+chmod 644 /opt/model-relay/relay.py
+chown root:root /etc/model-relay/relay.env
+chmod 600 /etc/model-relay/relay.env
+chmod 755 /usr/bin/model-relay
+
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl enable model-relay >/dev/null 2>&1 || true
+
+# 已经配置过（有真令牌）才自动拉起；全新安装先不启动，免得 token 空着就对外开
+if grep -qE '^CLIENT_TOKEN=..+' /etc/model-relay/relay.env 2>/dev/null \
+   && ! grep -q '^CLIENT_TOKEN=换成' /etc/model-relay/relay.env 2>/dev/null; then
+    systemctl restart model-relay >/dev/null 2>&1 || true
+fi
+
+cat <<'MSG'
+
+  model-relay 装好了。下一步就一条命令：
+
+      sudo model-relay setup
+
+  它会问你上游地址和上游 key，然后把「接入地址」和「配对令牌」打出来。
+  Windows 那边双击 modelrelay.exe，会自动扫到这台机器。
+
+MSG
+exit 0

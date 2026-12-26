@@ -1,0 +1,16 @@
+Package: model-relay
+Version: 1.0.0
+Architecture: all
+Maintainer: TaoByteDev <https://github.com/TaoByteDev>
+Section: net
+Priority: optional
+Depends: python3 (>= 3.8), adduser, passwd
+Recommends: tailscale
+Homepage: https://github.com/TaoByteDev/model-relay
+Description: 把内网模型服务转成 OpenAI 兼容接口的轻量中继
+ 一个单文件、零第三方依赖的网关，部署在内网的 Linux 机器上，
+ 把上游模型服务的 /v1 接口原样转出来，带令牌鉴权、模型白名单、
+ 并发上限、流式透传和连接重试。
+ .
+ 装完运行 sudo model-relay setup 走一遍配置向导即可。
+ 局域网内 Windows 客户端可自动发现，装了 Tailscale 还能远程用。
