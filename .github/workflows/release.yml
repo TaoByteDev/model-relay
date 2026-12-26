@@ -31,17 +31,17 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: model-relay v1.1.0
+          tag_name: v1.2.0
+          name: model-relay v1.2.0
           body: |
             ## 两个文件，装完就能用
 
             **Ubuntu（公司那台）**
             ```bash
-            sudo dpkg -i model-relay_1.1.0_all.deb
+            sudo dpkg -i model-relay_1.2.0_all.deb
             sudo model-relay setup
             ```
-            `setup` 问几个问题（上游地址、上游 key、要哪些模型、开不开翻译层），然后把**接入地址**和**配对令牌**打出来。
+            `setup` 问几个问题（上游地址、上游 key、要哪些模型、开不开翻译层），然后把**接入地址**和**令牌**打出来。
 
             **Windows（你那台）**
 
@@ -54,11 +54,25 @@ jobs:
 
             两个入口是同一个服务，同时可用。令牌是必须的，没有令牌一律 401。
 
-            ## 这一版新加的
+            ## 这一版新加的：令牌分舱（一人一把钥匙，互相看不见）
 
-            - **翻译层**：`sudo model-relay translate on` 多开一个 8081，你说中文它翻成英文问模型，再把回答翻回中文；说英文则原样透传
-            - **probe**：`sudo model-relay probe` 探一下上游模型支不支持工具调用，决定 Claude Code 能不能接
+            ```bash
+            sudo model-relay token add 搭档 company-gpt-pro 60   # 名字 模型白名单 每分钟次数
+            sudo model-relay token list                          # 只看指纹，不显示令牌
+            sudo model-relay token rm 搭档                        # 立刻吊销
+            ```
+
+            - 每个令牌是独立身份：自己的名字、自己的模型白名单、自己的每分钟限额，谁用超了不影响别人
+            - 服务端**不存任何对话内容**，进程重启什么都不剩
+            - **访问日志默认关**：不记谁在什么时候问了几次，令牌在日志里只剩 6 位指纹
+            - `curl -H "Authorization: Bearer <令牌>" http://<地址>/whoami` 只回答你自己的这一份
+
+            ## 还有
+
+            - **连通性自查**：`sudo model-relay doctor` 五项逐条打勾——进程、本机端口、上游、能不能出外网、别人该访问哪个地址；红了就是那条路不通
+            - **翻译层**：`sudo model-relay translate on` 多开 8081，中文进中文出
+            - **probe**：`sudo model-relay probe` 探上游支不支持工具调用（接 Claude Code 用）
           files: |
             dist/modelrelay.exe
-            dist/model-relay_1.1.0_all.deb
+            dist/model-relay_1.2.0_all.deb
           fail_on_unmatched_files: true
